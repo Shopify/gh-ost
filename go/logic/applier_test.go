@@ -918,9 +918,9 @@ func (suite *ApplierTestSuite) TestAtomicCutOverHandsLockToRename() {
 	suite.requireTablesSwapped()
 }
 
-// A handoff that arrives past its deadline, or has none as on an aborted cut-over, must
-// still look for the RENAME on the original table before killing it: once the magic table
-// is dropped, the RENAME needs a moment to get there.
+// A handoff that arrives past its deadline must still look for the RENAME on the original
+// table before killing it: once the magic table is dropped, the RENAME needs a moment to get
+// there.
 func (suite *ApplierTestSuite) TestAtomicCutOverChecksRenameBeforeKillingIt() {
 	h := suite.startAtomicCutOver(5)
 
@@ -929,6 +929,19 @@ func (suite *ApplierTestSuite) TestAtomicCutOverChecksRenameBeforeKillingIt() {
 	suite.requireHandoffOutcome(h, metrics.RenameHandoffConfirmed)
 	suite.Require().NoError(h.waitRenamed(5 * time.Second))
 	suite.requireTablesSwapped()
+}
+
+// An aborted cut-over attempt has failed as far as the migrator is concerned, so the RENAME
+// must not run, even if it could take the original table: it is killed without checking.
+func (suite *ApplierTestSuite) TestAtomicCutOverKillsRenameOnAbort() {
+	h := suite.startAtomicCutOver(5)
+
+	h.okToUnlockTable <- &AtomicCutOverRenameHandoff{Abort: true}
+	suite.Require().NoError(h.waitUnlocked())
+	suite.requireHandoffOutcome(h, metrics.RenameHandoffRenameKilled)
+	suite.requireSessionGone(h.renameSessionId)
+	suite.Require().Error(h.waitRenamed(time.Second))
+	suite.requireTablesNotSwapped()
 }
 
 // The RENAME can hit its lock_wait_timeout while gh-ost is still busy, e.g. on an

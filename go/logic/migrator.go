@@ -1060,8 +1060,7 @@ func (mgtr *Migrator) atomicCutOver() (err error) {
 	// takes the original table ahead of any queued DML, or can no longer run at all.
 	okToUnlockTable := make(chan *AtomicCutOverRenameHandoff, 4)
 	defer func() {
-		// Aborted cut-over: look for the RENAME only briefly before killing it.
-		okToUnlockTable <- &AtomicCutOverRenameHandoff{}
+		okToUnlockTable <- &AtomicCutOverRenameHandoff{Abort: true}
 	}()
 	rename := newAtomicCutOverRename()
 
@@ -1112,7 +1111,7 @@ func (mgtr *Migrator) atomicCutOver() (err error) {
 		// While the lock is held, the RENAME can only return by failing. Abort! Release the
 		// lock, once the lock session has made sure the RENAME cannot run anymore. (If the
 		// RENAME returns after the lock is released, this handoff is never read.)
-		okToUnlockTable <- &AtomicCutOverRenameHandoff{}
+		okToUnlockTable <- &AtomicCutOverRenameHandoff{Abort: true}
 	}()
 	renameSessionId := <-renameSessionIdChan
 	mgtr.migrationContext.Log.Infof("Session renaming tables is %+v", renameSessionId)
@@ -1130,7 +1129,7 @@ func (mgtr *Migrator) atomicCutOver() (err error) {
 	if err := mgtr.retryOperation(waitForRename, true); err != nil {
 		metrics.RecordCutOverPhase(mgtr.migrationContext.Metrics, metrics.CutOverPhaseMagicRename, time.Since(phaseStartTime), err)
 		// Abort! Release the lock
-		okToUnlockTable <- &AtomicCutOverRenameHandoff{}
+		okToUnlockTable <- &AtomicCutOverRenameHandoff{Abort: true}
 		return err
 	}
 	if !rename.hasReturned() {

@@ -66,12 +66,15 @@ var (
 // release the lock, once it has made sure the RENAME takes the original table before any
 // queued DML, or cannot run at all.
 type AtomicCutOverRenameHandoff struct {
+	// Abort means the cut-over attempt has failed, so the RENAME must not run: it is killed
+	// without checking whether it could take the original table. Deadline is then ignored.
+	Abort bool
 	// Deadline is when to stop waiting for the RENAME to queue on the original table, and to
 	// kill it instead. It is the earliest moment the RENAME can time out on the magic table,
 	// not the moment it fails on its own: MySQL applies lock_wait_timeout to each metadata
 	// lock separately, so once the magic table is dropped the RENAME waits on the ghost and
-	// original tables with fresh timeouts. A zero Deadline, as on an aborted cut-over, means:
-	// look for the RENAME on the original table for renameHandoffMinWait, then kill it.
+	// original tables with fresh timeouts. A Deadline in the past means: look for the RENAME
+	// on the original table for renameHandoffMinWait, then kill it.
 	Deadline time.Time
 }
 
@@ -1636,7 +1639,7 @@ func (apl *Applier) RevertAtomicCutOverWaitTimeout() {
 // AtomicCutOverMagicLock locks the original and magic tables, then waits on okToUnlockTable.
 // Before releasing the lock, it makes sure that rename, if issued, either takes the original
 // table ahead of any queued DML or can no longer run (see handOverLockToRename). A nil
-// handoff is treated like one with a zero Deadline.
+// handoff is treated as an abort.
 func (apl *Applier) AtomicCutOverMagicLock(sessionIdChan chan int64, tableLocked chan<- error, okToUnlockTable <-chan *AtomicCutOverRenameHandoff, tableUnlocked chan<- error, rename *atomicCutOverRename) error {
 	// However this ends, this session can no longer KILL the RENAME session afterwards.
 	defer rename.releaseSession()
@@ -1735,12 +1738,13 @@ func (apl *Applier) AtomicCutOverMagicLock(sessionIdChan chan int64, tableLocked
 	var handoffOutcome string
 	var handoffDuration time.Duration
 	if rename.SessionId() > 0 && apl.migrationContext.IsOpenMetadataLockInstruments && !apl.migrationContext.SkipMetadataLockCheck {
-		var deadline time.Time
-		if handoff != nil {
-			deadline = handoff.Deadline
-		}
 		handoffStartTime := time.Now()
-		handoffOutcome = apl.handOverLockToRename(tx, rename, deadline)
+		if handoff == nil || handoff.Abort {
+			apl.migrationContext.Log.Infof("Cut-over attempt aborted; making sure rename session %d cannot run before releasing the lock", rename.SessionId())
+			handoffOutcome = apl.killRenameSession(tx, rename)
+		} else {
+			handoffOutcome = apl.handOverLockToRename(tx, rename, handoff.Deadline)
+		}
 		handoffDuration = time.Since(handoffStartTime)
 	}
 	// No KILL can follow, so the RENAME session may go back to the pool.
