@@ -1065,7 +1065,8 @@ func (mgtr *Migrator) waitForRenameToBlock(rename *atomicCutOverRename, sessionI
 		if rename.hasReturned() {
 			return nil
 		}
-		if lastErr = mgtr.applier.ExpectProcess(ctx, sessionId, "metadata lock", "rename", renameMetadataLockQueryTimeout); lastErr == nil {
+		timeout := mgtr.applier.expectProcessTimeout(time.Until(deadline))
+		if lastErr = mgtr.applier.ExpectProcess(ctx, sessionId, "metadata lock", "rename", timeout); lastErr == nil {
 			return nil
 		}
 		if err := mgtr.checkAbort(); err != nil {
@@ -1094,8 +1095,19 @@ func (mgtr *Migrator) atomicCutOver() (err error) {
 	// On a handoff, the lock session releases the lock as soon as the RENAME, if issued,
 	// takes the original table ahead of any queued DML, or can no longer run at all.
 	okToUnlockTable := make(chan *AtomicCutOverRenameHandoff, 4)
+	// Closed when the lock session and RENAME goroutines exit; set once they are started.
+	var lockSessionExited, renameExited chan struct{}
 	defer func() {
 		okToUnlockTable <- &AtomicCutOverRenameHandoff{Abort: true}
+		// Let this attempt finish before another one can start: the lock session releases the
+		// lock only once the RENAME cannot run anymore, and the RENAME goroutine lets go of
+		// its connection after that.
+		if lockSessionExited != nil {
+			<-lockSessionExited
+		}
+		if renameExited != nil {
+			<-renameExited
+		}
 	}()
 	rename := newAtomicCutOverRename()
 
@@ -1105,7 +1117,9 @@ func (mgtr *Migrator) atomicCutOver() (err error) {
 	tableLocked := make(chan error, 2)
 	tableUnlocked := make(chan error, 2)
 	phaseStartTime := time.Now()
+	lockSessionExited = make(chan struct{})
 	go func() {
+		defer close(lockSessionExited)
 		if err := mgtr.applier.AtomicCutOverMagicLock(lockOriginalSessionIdChan, tableLocked, okToUnlockTable, tableUnlocked, rename); err != nil {
 			mgtr.migrationContext.Log.Errore(err)
 		}
@@ -1137,7 +1151,9 @@ func (mgtr *Migrator) atomicCutOver() (err error) {
 
 	renameSessionIdChan := make(chan int64, 2)
 	tablesRenamed := make(chan error, 2)
+	renameExited = make(chan struct{})
 	go func() {
+		defer close(renameExited)
 		// Only returns once the lock session is done; see rename.Returned() for the RENAME itself.
 		_ = mgtr.applier.AtomicCutoverRename(renameSessionIdChan, tablesRenamed, rename)
 	}()
@@ -1700,6 +1716,7 @@ func (mgtr *Migrator) initiateApplier() error {
 		}
 		mgtr.migrationContext.Log.Warning("proceeding without metadata lock check. There is a small chance of data loss if another session accesses the ghost table during cut-over. See https://github.com/github/gh-ost/pull/1536 for details")
 	}
+	mgtr.applier.DetectProcessListSource()
 
 	go mgtr.applier.InitiateHeartbeat()
 	return nil
