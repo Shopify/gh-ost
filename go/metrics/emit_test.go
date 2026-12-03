@@ -316,6 +316,28 @@ func TestRecordCutOverMetricsNilSafe(t *testing.T) {
 	RecordCutOverPhase(nil, CutOverPhaseMagicLock, time.Second, nil)
 	RecordCutOverAttempt(nil, CutOverOutcomeSuccess)
 	RecordCutOverTotal(nil, time.Second, nil)
+	RecordCutOverRenameHandoff(nil, RenameHandoffConfirmed, time.Second)
+}
+
+func TestRecordCutOverRenameHandoff(t *testing.T) {
+	spy := &cutOverSpy{}
+
+	RecordCutOverRenameHandoff(spy, RenameHandoffRenameKilled, 750*time.Millisecond)
+	RecordCutOverRenameHandoff(spy, "", time.Second)
+	RecordCutOverRenameHandoff(spy, RenameHandoffConfirmed, -time.Second)
+
+	if !slices.Equal(spy.histogramNames, []string{"cut_over.rename_handoff_duration_milliseconds"}) || spy.histogramValues[0] != 750 {
+		t.Fatalf("got histograms %#v values %#v", spy.histogramNames, spy.histogramValues)
+	}
+	if !slices.Equal(spy.histogramTags[0], []string{"outcome:rename_killed"}) {
+		t.Fatalf("got histogram tags %#v", spy.histogramTags[0])
+	}
+	if !slices.Equal(spy.countNames, []string{"cut_over.rename_handoffs_total"}) || spy.countValues[0] != 1 {
+		t.Fatalf("got counts %#v values %#v", spy.countNames, spy.countValues)
+	}
+	if !slices.Equal(spy.countTags[0], []string{"outcome:rename_killed"}) {
+		t.Fatalf("got count tags %#v", spy.countTags[0])
+	}
 }
 
 type histogramSpy struct {

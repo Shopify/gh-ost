@@ -24,6 +24,7 @@ import (
 
 	"github.com/github/gh-ost/go/base"
 	"github.com/github/gh-ost/go/binlog"
+	"github.com/github/gh-ost/go/metrics"
 	"github.com/github/gh-ost/go/mysql"
 	"github.com/github/gh-ost/go/sql"
 )
@@ -380,6 +381,8 @@ func (suite *ApplierTestSuite) TearDownTest() {
 	suite.Require().NoError(err)
 	_, err = suite.db.ExecContext(ctx, "DROP TABLE IF EXISTS "+getTestGhostTableName())
 	suite.Require().NoError(err)
+	_, err = suite.db.ExecContext(ctx, "DROP TABLE IF EXISTS "+getTestOldTableName())
+	suite.Require().NoError(err)
 }
 
 func (suite *ApplierTestSuite) TestInitDBConnections() {
@@ -734,6 +737,323 @@ func (suite *ApplierTestSuite) TestAnalyzeGhostTable() {
 	// connections, so the deferred Teardown above becomes a harmless second close.
 	applier.Teardown()
 	suite.Require().ErrorContains(applier.AnalyzeGhostTable(), "failed; refusing cut-over")
+}
+
+// atomicCutOverTestHarness drives AtomicCutOverMagicLock and AtomicCutoverRename the way
+// Migrator.atomicCutOver does, so that the lock handoff can be tested step by step.
+type atomicCutOverTestHarness struct {
+	applier         *Applier
+	okToUnlockTable chan *AtomicCutOverRenameHandoff
+	tableUnlocked   chan error
+	tablesRenamed   chan error
+	renameDone      chan struct{}
+	renameSessionId int64
+	metrics         *cutOverMetricsSpy
+}
+
+// startAtomicCutOver creates the original and ghost tables, locks the original table and
+// issues the RENAME, then returns once the RENAME is blocked. beforeRename, if set, runs
+// after the tables are locked and before the RENAME is issued.
+func (suite *ApplierTestSuite) startAtomicCutOver(lockTimeoutSeconds int64, beforeRename func()) *atomicCutOverTestHarness {
+	ctx := context.Background()
+
+	_, err := suite.db.ExecContext(ctx, fmt.Sprintf("CREATE TABLE %s (id INT PRIMARY KEY)", getTestTableName()))
+	suite.Require().NoError(err)
+	_, err = suite.db.ExecContext(ctx, fmt.Sprintf("CREATE TABLE %s (id INT PRIMARY KEY, foobar INT)", getTestGhostTableName()))
+	suite.Require().NoError(err)
+
+	connectionConfig, err := getTestConnectionConfig(ctx, suite.mysqlContainer)
+	suite.Require().NoError(err)
+
+	migrationContext := newTestMigrationContext()
+	migrationContext.ApplierConnectionConfig = connectionConfig
+	migrationContext.SetConnectionConfig("innodb")
+	migrationContext.CutOverLockTimeoutSeconds = lockTimeoutSeconds
+	migrationContext.AllowSetupMetadataLockInstruments = true
+	migrationContext.TableEngine = "InnoDB"
+	metricsSpy := &cutOverMetricsSpy{}
+	migrationContext.Metrics = metricsSpy
+
+	applier := NewApplier(migrationContext)
+	suite.T().Cleanup(applier.Teardown)
+	suite.Require().NoError(applier.InitDBConnections())
+	suite.Require().NoError(applier.StateMetadataLockInstrument())
+	suite.Require().True(migrationContext.IsOpenMetadataLockInstruments)
+
+	h := &atomicCutOverTestHarness{
+		applier:         applier,
+		okToUnlockTable: make(chan *AtomicCutOverRenameHandoff, 4),
+		tableUnlocked:   make(chan error, 2),
+		tablesRenamed:   make(chan error, 2),
+		renameDone:      make(chan struct{}),
+		metrics:         metricsSpy,
+	}
+
+	lockSessionIdChan := make(chan int64, 2)
+	tableLocked := make(chan error, 2)
+	go func() {
+		_ = applier.AtomicCutOverMagicLock(lockSessionIdChan, tableLocked, h.okToUnlockTable, h.tableUnlocked)
+	}()
+	suite.Require().NoError(<-tableLocked)
+
+	if beforeRename != nil {
+		beforeRename()
+	}
+
+	renameSessionIdChan := make(chan int64, 2)
+	go func() {
+		defer close(h.renameDone)
+		_ = applier.AtomicCutoverRename(renameSessionIdChan, h.tablesRenamed)
+	}()
+	h.renameSessionId = <-renameSessionIdChan
+	suite.Require().Eventually(func() bool {
+		return applier.ExpectProcess(h.renameSessionId, "metadata lock", "rename") == nil
+	}, 5*time.Second, 10*time.Millisecond, "RENAME never blocked")
+
+	return h
+}
+
+// waitUnlocked waits for the lock session to release the tables. Every handoff in these tests
+// releases them well within the timeout.
+func (h *atomicCutOverTestHarness) waitUnlocked() error {
+	const timeout = 5 * time.Second
+	select {
+	case err := <-h.tableUnlocked:
+		return err
+	case <-time.After(timeout):
+		return fmt.Errorf("tables still locked after %s", timeout)
+	}
+}
+
+func (h *atomicCutOverTestHarness) waitRenamed(timeout time.Duration) error {
+	select {
+	case err := <-h.tablesRenamed:
+		return err
+	case <-time.After(timeout):
+		return fmt.Errorf("RENAME still running after %s", timeout)
+	}
+}
+
+// requireHandoffOutcome checks the rename handoff metrics. Only call it once the tables are
+// unlocked: the metrics are emitted just before.
+func (suite *ApplierTestSuite) requireHandoffOutcome(h *atomicCutOverTestHarness, outcome string) {
+	tags := []string{"outcome:" + outcome}
+	suite.Require().Equal([]string{"cut_over.rename_handoffs_total"}, h.metrics.countNames)
+	suite.Require().Equal([][]string{tags}, h.metrics.countTags)
+	suite.Require().Equal([]string{"cut_over.rename_handoff_duration_milliseconds"}, h.metrics.histogramNames)
+	suite.Require().Equal([][]string{tags}, h.metrics.histogramTags)
+}
+
+// requireTablesNotSwapped checks that the original table still has its original schema.
+func (suite *ApplierTestSuite) requireTablesNotSwapped() {
+	var tableName, createTableSQL string
+	suite.Require().NoError(suite.db.QueryRow("SHOW CREATE TABLE "+getTestTableName()).Scan(&tableName, &createTableSQL))
+	suite.Require().NotContains(createTableSQL, "foobar")
+	suite.Require().NoError(suite.db.QueryRow("SHOW CREATE TABLE "+getTestGhostTableName()).Scan(&tableName, &createTableSQL))
+	suite.Require().Contains(createTableSQL, "foobar")
+}
+
+// startAtomicCutOverWithGhostReader is startAtomicCutOver with a session reading the ghost
+// table, so that the RENAME cannot get past the ghost table to the original table until
+// releaseGhost is called. Callers must defer releaseGhost: TearDownTest cannot drop the
+// ghost table while it is being read.
+func (suite *ApplierTestSuite) startAtomicCutOverWithGhostReader(lockTimeoutSeconds int64) (h *atomicCutOverTestHarness, releaseGhost func()) {
+	ctx := context.Background()
+
+	reader, err := suite.db.Conn(ctx)
+	suite.Require().NoError(err)
+	var readerTx *gosql.Tx
+	releaseGhost = func() {
+		if readerTx != nil {
+			_ = readerTx.Rollback()
+		}
+		_ = reader.Close()
+	}
+
+	h = suite.startAtomicCutOver(lockTimeoutSeconds, func() {
+		var err error
+		readerTx, err = reader.BeginTx(ctx, nil)
+		suite.Require().NoError(err)
+		// The open transaction keeps a shared metadata lock on the ghost table.
+		_, err = readerTx.ExecContext(ctx, "SELECT * FROM "+getTestGhostTableName())
+		suite.Require().NoError(err)
+	})
+	return h, releaseGhost
+}
+
+// requireTablesSwapped checks that the ghost table has replaced the original table.
+func (suite *ApplierTestSuite) requireTablesSwapped() {
+	var tableName, createTableSQL string
+	suite.Require().NoError(suite.db.QueryRow("SHOW CREATE TABLE "+getTestTableName()).Scan(&tableName, &createTableSQL))
+	suite.Require().Contains(createTableSQL, "foobar")
+}
+
+func (suite *ApplierTestSuite) TestAtomicCutOverHandsLockToRename() {
+	h := suite.startAtomicCutOver(5, nil)
+
+	h.okToUnlockTable <- &AtomicCutOverRenameHandoff{
+		SessionId: h.renameSessionId,
+		Deadline:  time.Now().Add(5 * time.Second),
+		Done:      h.renameDone,
+	}
+	suite.Require().NoError(h.waitUnlocked())
+	suite.requireHandoffOutcome(h, metrics.RenameHandoffConfirmed)
+	suite.Require().NoError(h.waitRenamed(5 * time.Second))
+	suite.requireTablesSwapped()
+}
+
+// A handoff that arrives past its deadline, or has none as on an aborted cut-over, must
+// still look for the RENAME on the original table before killing it: once the magic table
+// is dropped, the RENAME needs a moment to get there.
+func (suite *ApplierTestSuite) TestAtomicCutOverChecksRenameBeforeKillingIt() {
+	h := suite.startAtomicCutOver(5, nil)
+
+	h.okToUnlockTable <- &AtomicCutOverRenameHandoff{
+		SessionId: h.renameSessionId,
+		Done:      h.renameDone,
+	}
+	suite.Require().NoError(h.waitUnlocked())
+	suite.requireHandoffOutcome(h, metrics.RenameHandoffConfirmed)
+	suite.Require().NoError(h.waitRenamed(5 * time.Second))
+	suite.requireTablesSwapped()
+}
+
+// The RENAME can hit its lock_wait_timeout while gh-ost is still busy, e.g. on an
+// overloaded server. The lock must then be released right away rather than after polling
+// performance_schema for a RENAME that no longer exists.
+func (suite *ApplierTestSuite) TestAtomicCutOverReleasesLockRightAwayWhenRenameAlreadyFailed() {
+	h := suite.startAtomicCutOver(1, nil)
+
+	var mysqlErr *drivermysql.MySQLError
+	suite.Require().ErrorAs(h.waitRenamed(5*time.Second), &mysqlErr)
+	suite.Require().Equal(uint16(1205), mysqlErr.Number) // ER_LOCK_WAIT_TIMEOUT
+	select {
+	case <-h.renameDone:
+	case <-time.After(5 * time.Second):
+		suite.FailNow("RENAME goroutine did not return")
+	}
+
+	start := time.Now()
+	h.okToUnlockTable <- &AtomicCutOverRenameHandoff{
+		SessionId: h.renameSessionId,
+		// Far away, so that only the failed RENAME can explain a quick unlock.
+		Deadline: time.Now().Add(time.Minute),
+		Done:     h.renameDone,
+	}
+	suite.Require().NoError(h.waitUnlocked())
+	// The outcome shows which path was taken; the bound only rules out polling.
+	suite.requireHandoffOutcome(h, metrics.RenameHandoffRenameReturned)
+	suite.Require().Less(time.Since(start), time.Second)
+
+	suite.requireTablesNotSwapped()
+}
+
+// If the RENAME is blocked on something other than the original table, e.g. a session
+// reading the ghost table, unlocking could let DML reach the original table ahead of the
+// RENAME, and that DML would be lost (https://github.com/github/gh-ost/pull/1536). Once the
+// deadline passes, the RENAME must be killed before the lock is released.
+func (suite *ApplierTestSuite) TestAtomicCutOverKillsRenameNotWaitingOnOriginalTable() {
+	ctx := context.Background()
+	h, releaseGhost := suite.startAtomicCutOverWithGhostReader(10)
+	defer releaseGhost()
+
+	start := time.Now()
+	h.okToUnlockTable <- &AtomicCutOverRenameHandoff{
+		SessionId: h.renameSessionId,
+		Deadline:  time.Now().Add(500 * time.Millisecond),
+		Done:      h.renameDone,
+	}
+	suite.Require().NoError(h.waitUnlocked())
+	suite.Require().GreaterOrEqual(time.Since(start), 500*time.Millisecond)
+	suite.Require().Less(time.Since(start), 3*time.Second)
+	suite.requireHandoffOutcome(h, metrics.RenameHandoffRenameKilled)
+
+	// The RENAME was killed before the unlock, so it has already returned.
+	select {
+	case <-h.renameDone:
+	default:
+		suite.Fail("RENAME still running after the tables were unlocked")
+	}
+	suite.Require().Error(h.waitRenamed(time.Second))
+
+	// Releasing the ghost table must not let the RENAME run after all.
+	releaseGhost()
+	_, err := suite.db.ExecContext(ctx, fmt.Sprintf("INSERT INTO %s (id) VALUES (1)", getTestTableName()))
+	suite.Require().NoError(err)
+	suite.requireTablesNotSwapped()
+}
+
+// The kill must not depend on the applier's small connection pool, which an overloaded
+// server can keep busy: it is issued on the session holding the lock.
+func (suite *ApplierTestSuite) TestAtomicCutOverKillsRenameWhenConnectionPoolIsExhausted() {
+	ctx := context.Background()
+	h := suite.startAtomicCutOver(10, nil)
+
+	// The lock and RENAME sessions hold two pooled connections; take the last one.
+	conn, err := h.applier.db.Conn(ctx)
+	suite.Require().NoError(err)
+	defer conn.Close()
+
+	h.okToUnlockTable <- &AtomicCutOverRenameHandoff{
+		SessionId: h.renameSessionId,
+		Deadline:  time.Now().Add(300 * time.Millisecond),
+		Done:      h.renameDone,
+	}
+	// Checks cannot get a connection and time out, so the RENAME is never confirmed.
+	suite.Require().NoError(h.waitUnlocked())
+	suite.requireHandoffOutcome(h, metrics.RenameHandoffRenameKilled)
+	suite.Require().Error(h.waitRenamed(time.Second))
+	suite.requireTablesNotSwapped()
+}
+
+// An aborted migration must neither keep the lock until the deadline nor release it to
+// queued DML: the RENAME is killed right away.
+func (suite *ApplierTestSuite) TestAtomicCutOverKillsRenameWhenMigrationIsAborted() {
+	h, releaseGhost := suite.startAtomicCutOverWithGhostReader(10)
+	defer releaseGhost()
+
+	h.okToUnlockTable <- &AtomicCutOverRenameHandoff{
+		SessionId: h.renameSessionId,
+		Deadline:  time.Now().Add(time.Minute),
+		Done:      h.renameDone,
+	}
+	// Let the lock session start looking for the RENAME, then abort.
+	time.Sleep(200 * time.Millisecond)
+	start := time.Now()
+	h.applier.migrationContext.CancelContext()
+
+	suite.Require().NoError(h.waitUnlocked())
+	suite.Require().Less(time.Since(start), 2*time.Second)
+	suite.requireHandoffOutcome(h, metrics.RenameHandoffRenameKilled)
+	suite.Require().Error(h.waitRenamed(time.Second))
+
+	releaseGhost()
+	suite.requireTablesNotSwapped()
+}
+
+// If a killed RENAME does not return in time, the lock is released anyway rather than held
+// indefinitely, and the outcome says so.
+func (suite *ApplierTestSuite) TestAtomicCutOverReleasesLockWhenKilledRenameDoesNotReturn() {
+	defer func(old time.Duration) { killedRenameGracePeriod = old }(killedRenameGracePeriod)
+	killedRenameGracePeriod = 300 * time.Millisecond
+
+	h, releaseGhost := suite.startAtomicCutOverWithGhostReader(10)
+	defer releaseGhost()
+
+	start := time.Now()
+	h.okToUnlockTable <- &AtomicCutOverRenameHandoff{
+		SessionId: h.renameSessionId,
+		// Never closed, as if the killed RENAME never returned.
+		Done: make(chan struct{}),
+	}
+	suite.Require().NoError(h.waitUnlocked())
+	suite.Require().GreaterOrEqual(time.Since(start), killedRenameGracePeriod)
+	suite.requireHandoffOutcome(h, metrics.RenameHandoffKillTimedOut)
+
+	// The RENAME itself was killed.
+	suite.Require().Error(h.waitRenamed(time.Second))
+	releaseGhost()
+	suite.requireTablesNotSwapped()
 }
 
 func (suite *ApplierTestSuite) TestPanicOnWarningsInApplyIterationInsertQuerySucceedsWithUniqueKeyWarningInsertedByDMLEvent() {
