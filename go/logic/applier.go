@@ -67,6 +67,9 @@ var (
 	// reserveKillConnTimeout bounds reserving the connection that the lock session kills the
 	// RENAME on. No lock is held meanwhile; past it, the attempt fails and is retried.
 	reserveKillConnTimeout = 10 * time.Second
+	// reserveAtomicCutOverConnsTimeout bounds reserving the connections for a cut-over
+	// attempt. No lock is held meanwhile; past it, the attempt fails and is retried.
+	reserveAtomicCutOverConnsTimeout = 10 * time.Second
 )
 
 // execKill runs a KILL statement on conn. Tests replace it to simulate a server that stops
@@ -74,6 +77,33 @@ var (
 var execKill = func(ctx context.Context, conn *gosql.Conn, query string) error {
 	_, err := conn.ExecContext(ctx, query)
 	return err
+}
+
+// AtomicCutOverConns are the connections an atomic cut-over attempt uses while the original
+// table is locked: for the lock session, the RENAME, and the checks in between. They are
+// reserved, and checked to be alive, before the table is locked, from a pool of their own.
+// So while the table is locked, nothing has to log in, which can be slow on an overloaded
+// server, and nothing waits for the applier's small shared pool, which heartbeats and event
+// application also use.
+type AtomicCutOverConns struct {
+	Lock   *gosql.Conn
+	Rename *gosql.Conn
+	Checks *gosql.Conn
+}
+
+// Release gives the connections back to their pool. It waits for transactions still open on
+// them to end.
+func (c *AtomicCutOverConns) Release() {
+	for _, conn := range []*gosql.Conn{c.Lock, c.Rename, c.Checks} {
+		if conn != nil {
+			_ = conn.Close()
+		}
+	}
+}
+
+// rowQuerier is what cut-over checks need from a connection: *sql.DB and *sql.Conn have it.
+type rowQuerier interface {
+	QueryRowContext(ctx context.Context, query string, args ...any) *gosql.Row
 }
 
 // AtomicCutOverRenameHandoff tells the session holding the atomic cut-over lock that it may
@@ -228,6 +258,10 @@ type Applier struct {
 	// DetectProcessListSource.
 	processListFromThreads atomic.Bool
 	processListIndexed     atomic.Bool
+
+	// cutOverDB is the pool that atomic cut-over connections are reserved from; see
+	// ReserveAtomicCutOverConns.
+	cutOverDB *gosql.DB
 }
 
 func NewApplier(migrationContext *base.MigrationContext) *Applier {
@@ -1147,6 +1181,11 @@ func (apl *Applier) InitiateHeartbeat() {
 		if atomic.LoadInt64(&apl.migrationContext.HibernateUntil) > 0 {
 			return nil
 		}
+		// While the original table is locked for cut-over, nothing needs heartbeats, and
+		// writing them only adds load to a server that may already be struggling.
+		if atomic.LoadInt64(&apl.migrationContext.InCutOverCriticalSectionFlag) > 0 {
+			return nil
+		}
 		if _, err := apl.WriteChangelog("heartbeat", time.Now().Format(time.RFC3339Nano)); err != nil {
 			numSuccessiveFailures++
 			if numSuccessiveFailures > apl.migrationContext.MaxRetries() {
@@ -1634,27 +1673,76 @@ func (apl *Applier) GetSessionLockName(sessionId int64) string {
 	return fmt.Sprintf("gh-ost.%d.lock", sessionId)
 }
 
-// ExpectUsedLock expects the special hint voluntary lock to exist on given session
-func (apl *Applier) ExpectUsedLock(sessionId int64) error {
-	var result int64
-	query := `select /* gh-ost */ is_used_lock(?)`
+// ReserveAtomicCutOverConns reserves the connections for an atomic cut-over attempt; see
+// AtomicCutOverConns. Call it before locking anything: if the server is too busy to hand out
+// connections, the attempt then fails without having locked the table. The caller must
+// Release them.
+func (apl *Applier) ReserveAtomicCutOverConns(ctx context.Context) (*AtomicCutOverConns, error) {
+	const count = 3
+	if apl.cutOverDB == nil {
+		db, err := mysql.OpenDB(apl.connectionConfig.GetDBUri(apl.migrationContext.DatabaseName))
+		if err != nil {
+			return nil, fmt.Errorf("failed to open cut-over connection pool: %w", err)
+		}
+		db.SetMaxOpenConns(count)
+		db.SetMaxIdleConns(count)
+		apl.cutOverDB = db
+	}
+	ctx, cancel := context.WithTimeout(ctx, reserveAtomicCutOverConnsTimeout)
+	defer cancel()
+	conns := make([]*gosql.Conn, 0, count)
+	release := func() {
+		for _, conn := range conns {
+			_ = conn.Close()
+		}
+	}
+	var lastErr error
+	for attempt := 0; len(conns) < count && attempt < 2*count; attempt++ {
+		conn, err := apl.cutOverDB.Conn(ctx)
+		if err != nil {
+			release()
+			return nil, fmt.Errorf("failed to reserve cut-over connections: %w", err)
+		}
+		// An idle connection may have been closed by the server meanwhile: find out now, before
+		// the table is locked. A dead connection is discarded, and another one opened.
+		if lastErr = conn.PingContext(ctx); lastErr != nil {
+			_ = conn.Close()
+			continue
+		}
+		conns = append(conns, conn)
+	}
+	if len(conns) < count {
+		release()
+		return nil, fmt.Errorf("failed to reserve cut-over connections: %w", lastErr)
+	}
+	return &AtomicCutOverConns{Lock: conns[0], Rename: conns[1], Checks: conns[2]}, nil
+}
+
+// ExpectUsedLock expects the special hint voluntary lock to exist on given session. The check
+// runs on conn, and is bounded by timeout.
+func (apl *Applier) ExpectUsedLock(ctx context.Context, conn rowQuerier, sessionId int64, timeout time.Duration) error {
+	ctx, cancel, serverTimeoutMillis := checkQueryLimits(ctx, timeout)
+	defer cancel()
+	var result gosql.NullInt64
+	query := fmt.Sprintf(`select /*+ MAX_EXECUTION_TIME(%d) */ /* gh-ost */ is_used_lock(?)`, serverTimeoutMillis)
 	lockName := apl.GetSessionLockName(sessionId)
 	apl.migrationContext.Log.Infof("Checking session lock: %s", lockName)
-	if err := apl.db.QueryRow(query, lockName).Scan(&result); err != nil || result != sessionId {
+	if err := conn.QueryRowContext(ctx, query, lockName).Scan(&result); err != nil || result.Int64 != sessionId {
 		return fmt.Errorf("session lock %s expected to be found but wasn't", lockName)
 	}
 	return nil
 }
 
 // ExpectProcess expects the given session to show up in the process list, in a state and
-// running a statement that contain the given hints. The check is bounded by timeout.
+// running a statement that contain the given hints. The check runs on conn, and is bounded by
+// timeout.
 //
 // When this account can read performance_schema.threads (see DetectProcessListSource), it
 // looks the session up there by processlist_id, which is indexed from MySQL 8.0 on. Otherwise
 // it reads information_schema.processlist, which builds a row for every connection while
 // holding the server's thread-list lock: slow with thousands of connections, and it holds up
 // new logins meanwhile.
-func (apl *Applier) ExpectProcess(ctx context.Context, sessionId int64, stateHint, infoHint string, timeout time.Duration) error {
+func (apl *Applier) ExpectProcess(ctx context.Context, conn rowQuerier, sessionId int64, stateHint, infoHint string, timeout time.Duration) error {
 	ctx, cancel, serverTimeoutMillis := checkQueryLimits(ctx, timeout)
 	defer cancel()
 	query := `
@@ -1670,7 +1758,7 @@ func (apl *Applier) ExpectProcess(ctx context.Context, sessionId int64, stateHin
 			limit 1`
 	}
 	var found int
-	err := apl.db.QueryRowContext(ctx, fmt.Sprintf(query, serverTimeoutMillis), sessionId, stateHint, infoHint).Scan(&found)
+	err := conn.QueryRowContext(ctx, fmt.Sprintf(query, serverTimeoutMillis), sessionId, stateHint, infoHint).Scan(&found)
 	if errors.Is(err, gosql.ErrNoRows) {
 		return fmt.Errorf("cannot find process %d. Hints: %s, %s", sessionId, stateHint, infoHint)
 	}
@@ -1732,11 +1820,12 @@ func (apl *Applier) InitAtomicCutOverWaitTimeout(tx *gosql.Tx) error {
 	return err
 }
 
-// RevertAtomicCutOverWaitTimeout restores the original wait_timeout for the applier session post-cut-over.
-func (apl *Applier) RevertAtomicCutOverWaitTimeout() {
+// RevertAtomicCutOverWaitTimeout restores the original wait_timeout of the cut-over lock
+// session, before its connection goes back to the pool.
+func (apl *Applier) RevertAtomicCutOverWaitTimeout(tx *gosql.Tx) {
 	apl.migrationContext.Log.Infof("Reverting cut-over idle timeout to %d seconds", apl.migrationContext.ApplierWaitTimeout)
 	query := fmt.Sprintf(`set /* gh-ost */ session wait_timeout:=%d`, apl.migrationContext.ApplierWaitTimeout)
-	if _, err := sqlutils.ExecNoPrepare(apl.db, query); err != nil {
+	if _, err := tx.Exec(query); err != nil {
 		apl.migrationContext.Log.Errorf("failed to restore applier wait_timeout to %d seconds: %v",
 			apl.migrationContext.ApplierWaitTimeout, err,
 		)
@@ -1746,12 +1835,14 @@ func (apl *Applier) RevertAtomicCutOverWaitTimeout() {
 // AtomicCutOverMagicLock locks the original and magic tables, then waits on okToUnlockTable.
 // Before releasing the lock, it makes sure that rename, if issued, either takes the original
 // table ahead of any queued DML or can no longer run (see handOverLockToRename). A nil
-// handoff is treated as an abort.
-func (apl *Applier) AtomicCutOverMagicLock(sessionIdChan chan int64, tableLocked chan<- error, okToUnlockTable <-chan *AtomicCutOverRenameHandoff, tableUnlocked chan<- error, rename *atomicCutOverRename) error {
+// handoff is treated as an abort. It runs on conns.Lock, and checks on conns.Checks.
+func (apl *Applier) AtomicCutOverMagicLock(sessionIdChan chan int64, tableLocked chan<- error, okToUnlockTable <-chan *AtomicCutOverRenameHandoff, tableUnlocked chan<- error, rename *atomicCutOverRename, conns *AtomicCutOverConns) error {
 	// However this ends, this session can no longer KILL the RENAME session afterwards.
 	defer rename.releaseSession()
 
-	tx, err := apl.db.Begin()
+	// Not tied to the migration context: cancelling it would roll back the transaction, and
+	// so release the lock, before the RENAME is dealt with.
+	tx, err := conns.Lock.BeginTx(context.Background(), nil)
 	if err != nil {
 		tableLocked <- err
 		return err
@@ -1806,7 +1897,7 @@ func (apl *Applier) AtomicCutOverMagicLock(sessionIdChan chan int64, tableLocked
 		tableLocked <- err
 		return err
 	}
-	defer apl.RevertAtomicCutOverWaitTimeout()
+	defer apl.RevertAtomicCutOverWaitTimeout(tx)
 
 	query = fmt.Sprintf(`lock /* gh-ost */ tables %s.%s write, %s.%s write`,
 		sql.EscapeName(apl.migrationContext.DatabaseName),
@@ -1861,7 +1952,7 @@ func (apl *Applier) AtomicCutOverMagicLock(sessionIdChan chan int64, tableLocked
 			apl.migrationContext.Log.Infof("Cut-over attempt aborted; making sure rename session %d cannot run before releasing the lock", rename.SessionId())
 			handoffOutcome = apl.killRenameSession(killConn, rename)
 		case apl.migrationContext.IsOpenMetadataLockInstruments && !apl.migrationContext.SkipMetadataLockCheck:
-			handoffOutcome = apl.handOverLockToRename(killConn, rename, handoff.Deadline)
+			handoffOutcome = apl.handOverLockToRename(killConn, conns.Checks, rename, handoff.Deadline)
 		}
 		handoffDuration = time.Since(handoffStartTime)
 	}
@@ -1905,8 +1996,9 @@ func (apl *Applier) AtomicCutOverMagicLock(sessionIdChan chan int64, tableLocked
 // The RENAME is always checked at least once, and for at least renameHandoffMinWait, before
 // it is killed for missing the deadline. A check may overrun the deadline by up to
 // renameMetadataLockQueryTimeout. killConn is the connection to kill the RENAME on, if need
-// be. It returns the outcome, one of the metrics.RenameHandoff* values.
-func (apl *Applier) handOverLockToRename(killConn *gosql.Conn, rename *atomicCutOverRename, deadline time.Time) string {
+// be, and checks the connection to check on. It returns the outcome, one of the
+// metrics.RenameHandoff* values.
+func (apl *Applier) handOverLockToRename(killConn *gosql.Conn, checks rowQuerier, rename *atomicCutOverRename, deadline time.Time) string {
 	ctx := apl.migrationContext.GetContext()
 	sessionId := rename.SessionId()
 	if minDeadline := time.Now().Add(renameHandoffMinWait); deadline.Before(minDeadline) {
@@ -1923,7 +2015,7 @@ func (apl *Applier) handOverLockToRename(killConn *gosql.Conn, rename *atomicCut
 			apl.migrationContext.Log.Errorf("Rename session %d lost its connection (%v), but the RENAME may still be running on the server; killing it before releasing the lock", sessionId, rename.err)
 			return apl.killRenameSession(killConn, rename)
 		}
-		if lastErr = apl.ExpectMetadataLock(ctx, sessionId, renameMetadataLockQueryTimeout); lastErr == nil {
+		if lastErr = apl.ExpectMetadataLock(ctx, checks, sessionId, renameMetadataLockQueryTimeout); lastErr == nil {
 			apl.migrationContext.Log.Infof("Rename session %d is pending lock on the original table", sessionId)
 			return metrics.RenameHandoffConfirmed
 		}
@@ -2032,13 +2124,12 @@ func (apl *Applier) killRenameSession(killConn *gosql.Conn, rename *atomicCutOve
 }
 
 // AtomicCutoverRename issues the atomic RENAME, which is expected to block behind the
-// cut-over lock, and reports on rename. Its connection, and with it the RENAME session, only
-// goes back to the pool once the lock session is done with it (see
-// atomicCutOverRename.releaseSession), and not at all if a KILL may still arrive (see
-// atomicCutOverRename.discardSession): a KILL meant for the RENAME must never reach a session
-// that the pool has handed to other work.
-func (apl *Applier) AtomicCutoverRename(sessionIdChan chan int64, tablesRenamed chan<- error, rename *atomicCutOverRename) error {
-	var conn *gosql.Conn
+// cut-over lock, on conn, and reports on rename. It holds on to conn, and with it the RENAME
+// session, until the lock session is done with it (see atomicCutOverRename.releaseSession),
+// and discards conn if a KILL may still arrive (see atomicCutOverRename.discardSession): a
+// KILL meant for the RENAME must never reach a session that was handed to other work. The
+// caller releases conn.
+func (apl *Applier) AtomicCutoverRename(sessionIdChan chan int64, tablesRenamed chan<- error, rename *atomicCutOverRename, conn *gosql.Conn) error {
 	var tx *gosql.Tx
 	var renameIssued bool
 	var renameErr error
@@ -2050,18 +2141,13 @@ func (apl *Applier) AtomicCutoverRename(sessionIdChan chan int64, tablesRenamed 
 		if tx != nil {
 			tx.Rollback()
 		}
-		if conn != nil {
-			if rename.discard.Load() {
-				// Returning driver.ErrBadConn makes database/sql close the connection.
-				_ = conn.Raw(func(any) error { return driver.ErrBadConn })
-			}
-			_ = conn.Close()
+		if rename.discard.Load() {
+			// Returning driver.ErrBadConn makes database/sql close the connection, rather than
+			// give it back to the pool on release.
+			_ = conn.Raw(func(any) error { return driver.ErrBadConn })
 		}
 	}()
 	var err error
-	if conn, err = apl.db.Conn(context.Background()); err != nil {
-		return err
-	}
 	if tx, err = conn.BeginTx(context.Background(), nil); err != nil {
 		return err
 	}
@@ -2375,6 +2461,9 @@ func (apl *Applier) Teardown() {
 	if apl.killDB != nil {
 		apl.killDB.Close()
 	}
+	if apl.cutOverDB != nil {
+		apl.cutOverDB.Close()
+	}
 	atomic.StoreInt64(&apl.finishedMigrating, 1)
 }
 
@@ -2389,8 +2478,8 @@ func checkQueryLimits(ctx context.Context, timeout time.Duration) (context.Conte
 }
 
 // ExpectMetadataLock expects the given session to be waiting for an exclusive metadata lock
-// on the original table. The check is bounded by timeout.
-func (apl *Applier) ExpectMetadataLock(ctx context.Context, sessionId int64, timeout time.Duration) error {
+// on the original table. The check runs on conn, and is bounded by timeout.
+func (apl *Applier) ExpectMetadataLock(ctx context.Context, conn rowQuerier, sessionId int64, timeout time.Duration) error {
 	ctx, cancel, serverTimeoutMillis := checkQueryLimits(ctx, timeout)
 	defer cancel()
 	query := fmt.Sprintf(`
@@ -2403,7 +2492,7 @@ func (apl *Applier) ExpectMetadataLock(ctx context.Context, sessionId int64, tim
 			limit 1
 	`, serverTimeoutMillis)
 	var ownerThreadId int64
-	err := apl.db.QueryRowContext(ctx, query, apl.migrationContext.DatabaseName, apl.migrationContext.OriginalTableName, sessionId).Scan(&ownerThreadId)
+	err := conn.QueryRowContext(ctx, query, apl.migrationContext.DatabaseName, apl.migrationContext.OriginalTableName, sessionId).Scan(&ownerThreadId)
 	if errors.Is(err, gosql.ErrNoRows) {
 		return fmt.Errorf("cannot find PENDING metadata lock on original table: `%s`.`%s`", apl.migrationContext.DatabaseName, apl.migrationContext.OriginalTableName)
 	}
