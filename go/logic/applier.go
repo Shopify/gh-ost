@@ -218,6 +218,10 @@ type Applier struct {
 	// killDB is the pool that the cut-over lock session reserves its kill connection from;
 	// see reserveKillConn.
 	killDB *gosql.DB
+
+	// processListFromThreads is whether ExpectProcess can use performance_schema.threads;
+	// see DetectProcessListSource.
+	processListFromThreads atomic.Bool
 }
 
 func NewApplier(migrationContext *base.MigrationContext) *Applier {
@@ -906,6 +910,34 @@ func (apl *Applier) StateMetadataLockInstrument() error {
 	return nil
 }
 
+// DetectProcessListSource checks whether this account can read performance_schema.threads,
+// which ExpectProcess then uses to look sessions up by id. That needs performance_schema to be
+// on and SELECT on the table, but no instrument: it does not depend on the metadata lock
+// instrument, nor on --skip-metadata-lock-check. Otherwise ExpectProcess falls back to
+// information_schema.processlist.
+func (apl *Applier) DetectProcessListSource() {
+	query := `select /*+ MAX_EXECUTION_TIME(300) */ /* gh-ost */ 1 from performance_schema.threads where processlist_id = connection_id()`
+	var found int
+	// With performance_schema off, the table is empty and no row is found.
+	err := apl.db.QueryRow(query).Scan(&found)
+	apl.processListFromThreads.Store(err == nil)
+	if err != nil {
+		apl.migrationContext.Log.Infof("Cannot look sessions up in performance_schema.threads (%v); cut-over will read information_schema.processlist instead", err)
+	}
+}
+
+// expectProcessTimeout caps one ExpectProcess check, made with untilDeadline left to wait.
+// Looking a session up in performance_schema.threads is cheap, so a slow check is cut short and
+// retried. Scanning information_schema.processlist takes time that grows with the number of
+// connections: a scan cut short would only be restarted, and might never finish, so it gets
+// the time left until the deadline instead.
+func (apl *Applier) expectProcessTimeout(untilDeadline time.Duration) time.Duration {
+	if apl.processListFromThreads.Load() {
+		return renameMetadataLockQueryTimeout
+	}
+	return max(renameMetadataLockQueryTimeout, untilDeadline)
+}
+
 // dropTriggers drop the triggers on the applied host
 func (apl *Applier) DropTriggersFromGhost() error {
 	if len(apl.migrationContext.Triggers) > 0 {
@@ -1578,10 +1610,11 @@ func (apl *Applier) ExpectUsedLock(sessionId int64) error {
 // ExpectProcess expects the given session to show up in the process list, in a state and
 // running a statement that contain the given hints. The check is bounded by timeout.
 //
-// With performance_schema available, it looks the session up in performance_schema.threads,
-// which is indexed by processlist_id. Otherwise it reads information_schema.processlist,
-// which builds a row for every connection while holding the server's thread-list lock: slow
-// with thousands of connections, and it holds up new logins meanwhile.
+// When this account can read performance_schema.threads (see DetectProcessListSource), it
+// looks the session up there, by the indexed processlist_id. Otherwise it reads
+// information_schema.processlist, which builds a row for every connection while holding the
+// server's thread-list lock: slow with thousands of connections, and it holds up new logins
+// meanwhile.
 func (apl *Applier) ExpectProcess(ctx context.Context, sessionId int64, stateHint, infoHint string, timeout time.Duration) error {
 	ctx, cancel, serverTimeoutMillis := checkQueryLimits(ctx, timeout)
 	defer cancel()
@@ -1590,8 +1623,7 @@ func (apl *Applier) ExpectProcess(ctx context.Context, sessionId int64, stateHin
 			from information_schema.processlist
 			where id = ? and state like concat('%%', ?, '%%') and info like concat('%%', ?, '%%')
 			limit 1`
-	// The metadata lock instrument is only found enabled when performance_schema is on.
-	if apl.migrationContext.IsOpenMetadataLockInstruments {
+	if apl.processListFromThreads.Load() {
 		query = `
 		select /*+ MAX_EXECUTION_TIME(%d) */ /* gh-ost */ 1
 			from performance_schema.threads
@@ -1781,12 +1813,15 @@ func (apl *Applier) AtomicCutOverMagicLock(sessionIdChan chan int64, tableLocked
 	// Make sure the RENAME, not queued DML, gets the original table once it is unlocked.
 	var handoffOutcome string
 	var handoffDuration time.Duration
-	if rename.SessionId() > 0 && apl.migrationContext.IsOpenMetadataLockInstruments && !apl.migrationContext.SkipMetadataLockCheck {
+	if rename.SessionId() > 0 {
 		handoffStartTime := time.Now()
-		if handoff == nil || handoff.Abort {
+		switch {
+		case handoff == nil || handoff.Abort:
+			// Killing needs no metadata lock instrumentation, nor performance_schema at all, so
+			// this holds with --skip-metadata-lock-check too.
 			apl.migrationContext.Log.Infof("Cut-over attempt aborted; making sure rename session %d cannot run before releasing the lock", rename.SessionId())
 			handoffOutcome = apl.killRenameSession(killConn, rename)
-		} else {
+		case apl.migrationContext.IsOpenMetadataLockInstruments && !apl.migrationContext.SkipMetadataLockCheck:
 			handoffOutcome = apl.handOverLockToRename(killConn, rename, handoff.Deadline)
 		}
 		handoffDuration = time.Since(handoffStartTime)

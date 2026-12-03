@@ -783,6 +783,7 @@ func (suite *ApplierTestSuite) lockForCutOver(lockTimeoutSeconds int64, configur
 	suite.Require().NoError(applier.InitDBConnections())
 	suite.Require().NoError(applier.StateMetadataLockInstrument())
 	suite.Require().True(migrationContext.IsOpenMetadataLockInstruments)
+	applier.DetectProcessListSource()
 
 	h := &atomicCutOverTestHarness{
 		suite:           suite,
@@ -1040,20 +1041,107 @@ func (suite *ApplierTestSuite) TestWaitForRenameToBlockChecksOften() {
 	suite.Require().NoError(<-blockedDone)
 }
 
+// performance_schema.threads is used whenever this account can read it, whatever the state of
+// the metadata lock instrument; information_schema.processlist only when it cannot.
+func (suite *ApplierTestSuite) TestDetectProcessListSource() {
+	ctx := context.Background()
+	newApplier := func(user, password string) *Applier {
+		connectionConfig, err := getTestConnectionConfig(ctx, suite.mysqlContainer)
+		suite.Require().NoError(err)
+		if user != "" {
+			connectionConfig.User = user
+			connectionConfig.Password = password
+		}
+		migrationContext := newTestMigrationContext()
+		migrationContext.ApplierConnectionConfig = connectionConfig
+		migrationContext.SetConnectionConfig("innodb")
+		applier := NewApplier(migrationContext)
+		suite.T().Cleanup(applier.Teardown)
+		suite.Require().NoError(applier.InitDBConnections())
+		return applier
+	}
+	_, err := suite.db.ExecContext(ctx, fmt.Sprintf("CREATE TABLE %s (id INT PRIMARY KEY)", getTestTableName()))
+	suite.Require().NoError(err)
+
+	applier := newApplier("", "")
+	applier.DetectProcessListSource()
+	suite.Require().True(applier.processListFromThreads.Load())
+
+	// With the metadata lock instrument disabled, as with --skip-metadata-lock-check.
+	_, err = suite.db.ExecContext(ctx, "UPDATE performance_schema.setup_instruments SET ENABLED = 'NO', TIMED = 'NO' WHERE NAME = 'wait/lock/metadata/sql/mdl'")
+	suite.Require().NoError(err)
+	defer func() {
+		_, err := suite.db.ExecContext(ctx, "UPDATE performance_schema.setup_instruments SET ENABLED = 'YES', TIMED = 'YES' WHERE NAME = 'wait/lock/metadata/sql/mdl'")
+		suite.Require().NoError(err)
+	}()
+	suite.Require().NoError(applier.StateMetadataLockInstrument())
+	suite.Require().False(applier.migrationContext.IsOpenMetadataLockInstruments)
+	applier.DetectProcessListSource()
+	suite.Require().True(applier.processListFromThreads.Load())
+
+	// An account that may read setup_instruments, but not threads.
+	const user, password = "gh-ost-no-threads", "no-threads-password"
+	for _, query := range []string{
+		fmt.Sprintf("CREATE USER '%s'@'%%' IDENTIFIED BY '%s'", user, password),
+		fmt.Sprintf("GRANT ALL ON `%s`.* TO '%s'@'%%'", testMysqlDatabase, user),
+		fmt.Sprintf("GRANT SELECT ON performance_schema.setup_instruments TO '%s'@'%%'", user),
+	} {
+		_, err := suite.db.ExecContext(ctx, query)
+		suite.Require().NoError(err)
+	}
+	defer func() {
+		_, err := suite.db.ExecContext(ctx, fmt.Sprintf("DROP USER '%s'@'%%'", user))
+		suite.Require().NoError(err)
+	}()
+	restricted := newApplier(user, password)
+	restricted.DetectProcessListSource()
+	suite.Require().False(restricted.processListFromThreads.Load())
+}
+
+// A cheap performance_schema.threads lookup is cut short and retried; an
+// information_schema.processlist scan gets the time left until the deadline, so that a slow
+// scan is not restarted over and over.
+func (suite *ApplierTestSuite) TestExpectProcessTimeout() {
+	applier := NewApplier(newTestMigrationContext())
+	applier.processListFromThreads.Store(true)
+	suite.Require().Equal(renameMetadataLockQueryTimeout, applier.expectProcessTimeout(3*time.Second))
+	applier.processListFromThreads.Store(false)
+	suite.Require().Equal(3*time.Second, applier.expectProcessTimeout(3*time.Second))
+	suite.Require().Equal(renameMetadataLockQueryTimeout, applier.expectProcessTimeout(10*time.Millisecond))
+}
+
+// Without metadata lock checks, e.g. with --skip-metadata-lock-check or without the
+// instrument, an aborted attempt must still kill the RENAME before releasing the lock:
+// otherwise it can swap the tables after writes resume.
+func (suite *ApplierTestSuite) TestAtomicCutOverKillsRenameOnAbortWithoutMetadataLockCheck() {
+	h := suite.lockForCutOver(5, func(migrationContext *base.MigrationContext) {
+		migrationContext.SkipMetadataLockCheck = true
+	})
+	h.applier.migrationContext.IsOpenMetadataLockInstruments = false
+	h.startRename()
+
+	h.okToUnlockTable <- &AtomicCutOverRenameHandoff{Abort: true}
+	suite.Require().NoError(h.waitUnlocked())
+	suite.requireHandoffOutcome(h, metrics.RenameHandoffRenameKilled)
+	suite.requireSessionGone(h.renameSessionId)
+	suite.Require().Error(h.waitRenamed(time.Second))
+	suite.requireTablesNotSwapped()
+}
+
 // ExpectProcess finds the blocked RENAME both through performance_schema.threads and,
-// without performance_schema, through information_schema.processlist.
+// when that cannot be read, through information_schema.processlist.
 func (suite *ApplierTestSuite) TestExpectProcess() {
 	ctx := context.Background()
 	h := suite.startAtomicCutOver(5)
-	migrationContext := h.applier.migrationContext
+	suite.Require().True(h.applier.processListFromThreads.Load())
 
 	for _, performanceSchema := range []bool{true, false} {
-		migrationContext.IsOpenMetadataLockInstruments = performanceSchema
+		h.applier.processListFromThreads.Store(performanceSchema)
 		suite.Require().NoError(h.applier.ExpectProcess(ctx, h.renameSessionId, "metadata lock", "rename", time.Second), "performance_schema: %v", performanceSchema)
 		suite.Require().Error(h.applier.ExpectProcess(ctx, h.renameSessionId, "metadata lock", "no such statement", time.Second), "performance_schema: %v", performanceSchema)
 		suite.Require().Error(h.applier.ExpectProcess(ctx, h.renameSessionId+1000, "metadata lock", "rename", time.Second), "performance_schema: %v", performanceSchema)
 	}
-	migrationContext.IsOpenMetadataLockInstruments = true
+	h.applier.processListFromThreads.Store(true)
 
 	h.okToUnlockTable <- &AtomicCutOverRenameHandoff{Deadline: time.Now().Add(5 * time.Second)}
 	suite.Require().NoError(h.waitUnlocked())
