@@ -115,6 +115,10 @@ type Migrator struct {
 	applyEventsInFlight int64
 
 	finishedMigrating int64
+
+	// cutOverStartTime is set when the first cut-over attempt passes the
+	// postpone gate; see markCutOverStarted.
+	cutOverStartTime time.Time
 }
 
 func NewMigrator(context *base.MigrationContext, appVersion string) *Migrator {
@@ -1628,8 +1632,16 @@ func (mgtr *Migrator) cutOverWithMetrics(retrier func(func() error, ...bool) err
 	return mgtr.cutOverOperationWithMetrics(retrier, mgtr.cutOver)
 }
 
+// markCutOverStarted records when cut-over begins, once: after the first attempt
+// passes throttling and the postpone gate, so total duration excludes that wait.
+func (mgtr *Migrator) markCutOverStarted() {
+	if mgtr.cutOverStartTime.IsZero() {
+		mgtr.cutOverStartTime = time.Now()
+	}
+}
+
 func (mgtr *Migrator) cutOverOperationWithMetrics(retrier func(func() error, ...bool) error, operation func() error) error {
-	cutOverStartTime := time.Now()
+	mgtr.cutOverStartTime = time.Time{}
 	err := retrier(func() error {
 		err := operation()
 		if err != nil {
@@ -1642,7 +1654,10 @@ func (mgtr *Migrator) cutOverOperationWithMetrics(retrier func(func() error, ...
 	if err != nil {
 		metrics.RecordCutOverAttempt(mgtr.migrationContext.Metrics, metrics.CutOverOutcomeAbort)
 	}
-	metrics.RecordCutOverTotal(mgtr.migrationContext.Metrics, time.Since(cutOverStartTime), err)
+	// No total if cut-over never got past the postpone gate.
+	if !mgtr.cutOverStartTime.IsZero() {
+		metrics.RecordCutOverTotal(mgtr.migrationContext.Metrics, time.Since(mgtr.cutOverStartTime), err)
+	}
 	return err
 }
 
@@ -1739,6 +1754,7 @@ func (mgtr *Migrator) cutOver() (err error) {
 	atomic.StoreInt64(&mgtr.migrationContext.IsPostponingCutOver, 0)
 	mgtr.migrationContext.MarkPointOfInterest()
 	mgtr.migrationContext.Log.Debugf("checking for cut-over postpone: complete")
+	mgtr.markCutOverStarted()
 
 	// Force a synchronous ANALYZE on the ghost table here — after the postpone gate
 	// releases, before atomicCutOver() takes the source write lock, and before

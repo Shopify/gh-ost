@@ -495,10 +495,11 @@ func (s *progressGaugeSpy) Count(_ string, _ int64, _ ...string)       {}
 func (s *progressGaugeSpy) Histogram(_ string, _ float64, _ ...string) {}
 
 type cutOverMetricsSpy struct {
-	countNames     []string
-	countTags      [][]string
-	histogramNames []string
-	histogramTags  [][]string
+	countNames      []string
+	countTags       [][]string
+	histogramNames  []string
+	histogramValues []float64
+	histogramTags   [][]string
 }
 
 func (s *cutOverMetricsSpy) Gauge(_ string, _ float64, _ ...string) {}
@@ -508,8 +509,9 @@ func (s *cutOverMetricsSpy) Count(name string, _ int64, tags ...string) {
 	s.countTags = append(s.countTags, append([]string(nil), tags...))
 }
 
-func (s *cutOverMetricsSpy) Histogram(name string, _ float64, tags ...string) {
+func (s *cutOverMetricsSpy) Histogram(name string, value float64, tags ...string) {
 	s.histogramNames = append(s.histogramNames, name)
+	s.histogramValues = append(s.histogramValues, value)
 	s.histogramTags = append(s.histogramTags, append([]string(nil), tags...))
 }
 
@@ -533,6 +535,7 @@ func TestCutOverOperationWithMetricsRetryThenSuccess(t *testing.T) {
 	}
 	operation := func() error {
 		attempts++
+		migrator.markCutOverStarted()
 		if attempts == 1 {
 			return errors.New("transient cutover failure")
 		}
@@ -557,6 +560,7 @@ func TestCutOverOperationWithMetricsAbort(t *testing.T) {
 		return operation()
 	}
 	operation := func() error {
+		migrator.markCutOverStarted()
 		return cutOverErr
 	}
 
@@ -565,6 +569,61 @@ func TestCutOverOperationWithMetricsAbort(t *testing.T) {
 	assert.Equal(t, [][]string{{"outcome:" + metrics.CutOverOutcomeRetry}, {"outcome:" + metrics.CutOverOutcomeAbort}}, spy.countTags)
 	assert.Equal(t, []string{"cut_over.total_duration_milliseconds"}, spy.histogramNames)
 	assert.Equal(t, [][]string{{"outcome:" + metrics.CutOverOutcomeAbort}}, spy.histogramTags)
+}
+
+// The total starts when the first attempt passes the postpone gate: the wait
+// before it is excluded, a later retry is included.
+func TestCutOverOperationWithMetricsExcludesPostpone(t *testing.T) {
+	const postpone, attempt = 200 * time.Millisecond, 30 * time.Millisecond
+	spy := &cutOverMetricsSpy{}
+	ctx := base.NewMigrationContext()
+	ctx.Metrics = spy
+	migrator := NewMigrator(ctx, "test")
+
+	retrier := func(operation func() error, _ ...bool) error {
+		if err := operation(); err == nil {
+			return nil
+		}
+		return operation()
+	}
+	attempts := 0
+	operation := func() error {
+		attempts++
+		if attempts == 1 {
+			time.Sleep(postpone)
+		}
+		migrator.markCutOverStarted()
+		time.Sleep(attempt)
+		if attempts == 1 {
+			return errors.New("transient cutover failure")
+		}
+		return nil
+	}
+
+	require.NoError(t, migrator.cutOverOperationWithMetrics(retrier, operation))
+	require.Equal(t, []string{"cut_over.total_duration_milliseconds"}, spy.histogramNames)
+	assert.GreaterOrEqual(t, spy.histogramValues[0], float64((2 * attempt).Milliseconds()))
+	assert.Less(t, spy.histogramValues[0], float64(postpone.Milliseconds()))
+}
+
+// Aborting while still postponed emits no total duration.
+func TestCutOverOperationWithMetricsAbortBeforeStart(t *testing.T) {
+	spy := &cutOverMetricsSpy{}
+	ctx := base.NewMigrationContext()
+	ctx.Metrics = spy
+	migrator := NewMigrator(ctx, "test")
+	cutOverErr := errors.New("aborted while postponed")
+
+	retrier := func(operation func() error, _ ...bool) error {
+		return operation()
+	}
+	operation := func() error {
+		return cutOverErr
+	}
+
+	require.ErrorIs(t, migrator.cutOverOperationWithMetrics(retrier, operation), cutOverErr)
+	assert.Equal(t, [][]string{{"outcome:" + metrics.CutOverOutcomeRetry}, {"outcome:" + metrics.CutOverOutcomeAbort}}, spy.countTags)
+	assert.Empty(t, spy.histogramNames)
 }
 
 // TestAnalyzeGhostTableBeforeCutOver covers the cut-over orchestration contract for
