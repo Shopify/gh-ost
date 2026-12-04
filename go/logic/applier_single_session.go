@@ -130,6 +130,12 @@ func (owner *singleSessionCutOver) ApplyDMLEventQueries(ctx context.Context, eve
 	return nil
 }
 
+// CreateTriggers installs the original trigger definitions on the lock owner.
+// It must run after the final DML drain: replay must never fire ghost triggers.
+func (owner *singleSessionCutOver) CreateTriggers(ctx context.Context) error {
+	return owner.applier.createTriggers(ctx, owner.applier.migrationContext.GetGhostTableName(), owner.conn.ExecContext)
+}
+
 // Rename swaps the tables on the lock-owning connection.
 func (owner *singleSessionCutOver) Rename(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {

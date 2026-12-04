@@ -11,6 +11,7 @@ import (
 
 	"github.com/github/gh-ost/go/base"
 	"github.com/github/gh-ost/go/binlog"
+	"github.com/github/gh-ost/go/mysql"
 	"github.com/github/gh-ost/go/sql"
 	drivermysql "github.com/go-sql-driver/mysql"
 	"github.com/stretchr/testify/require"
@@ -23,6 +24,7 @@ type singleSessionStep struct {
 	err      error
 	affected []int64
 	warnings [][][]driver.Value
+	columns  []string
 	check    func(context.Context, []driver.NamedValue)
 }
 type singleSessionDriver struct {
@@ -59,7 +61,7 @@ func (d *singleSessionDriver) ExecContext(ctx context.Context, q string, args []
 }
 func (d *singleSessionDriver) QueryContext(ctx context.Context, q string, args []driver.NamedValue) (driver.Rows, error) {
 	s := d.step(ctx, q, args)
-	return &singleSessionWarningRows{sets: s.warnings}, s.err
+	return &singleSessionWarningRows{sets: s.warnings, columns: s.columns}, s.err
 }
 
 type singleSessionResult []int64
@@ -70,12 +72,18 @@ func (r singleSessionResult) AllLastInsertIds() []int64    { return make([]int64
 func (r singleSessionResult) AllRowsAffected() []int64     { return r }
 
 type singleSessionWarningRows struct {
-	sets [][][]driver.Value
-	row  int
+	sets    [][][]driver.Value
+	row     int
+	columns []string
 }
 
-func (r *singleSessionWarningRows) Columns() []string { return []string{"Level", "Code", "Message"} }
-func (r *singleSessionWarningRows) Close() error      { return nil }
+func (r *singleSessionWarningRows) Columns() []string {
+	if r.columns != nil {
+		return r.columns
+	}
+	return []string{"Level", "Code", "Message"}
+}
+func (r *singleSessionWarningRows) Close() error { return nil }
 func (r *singleSessionWarningRows) Next(dest []driver.Value) error {
 	if len(r.sets) == 0 || r.row == len(r.sets[0]) {
 		return io.EOF
@@ -116,6 +124,54 @@ func newSingleSessionTestOwner(t *testing.T, steps ...singleSessionStep) (*singl
 }
 func singleSessionInsert(id int) *binlog.BinlogDMLEvent {
 	return &binlog.BinlogDMLEvent{DML: binlog.InsertDML, NewColumnValues: sql.ToColumnValues([]interface{}{id, "value"})}
+}
+
+func TestSingleSessionCreatesTriggersOnOwnerAfterCommit(t *testing.T) {
+	owner, _ := newSingleSessionTestOwner(t,
+		singleSessionStep{contains: "LOCK /* gh-ost */ TABLES"},
+		singleSessionStep{contains: "insert /* gh-ost", affected: []int64{1}},
+		singleSessionStep{contains: "COMMIT"},
+		singleSessionStep{contains: "create /* gh-ost */ trigger `audit_ght` AFTER INSERT on `testdb`.`_items_gho` for each row\n\t\tINSERT INTO audit VALUES (NEW.id)"},
+		singleSessionStep{contains: "RENAME /* gh-ost */ TABLE"},
+		singleSessionStep{contains: "UNLOCK TABLES"},
+	)
+	c := owner.applier.migrationContext
+	c.IncludeTriggers, c.TriggerSuffix = true, "_ght"
+	c.Triggers = []mysql.Trigger{{Name: "audit", Timing: "AFTER", Event: "INSERT", Statement: "INSERT INTO audit VALUES (NEW.id)"}}
+	ctx := context.Background()
+	require.NoError(t, owner.Lock(ctx))
+	require.NoError(t, owner.ApplyDMLEventQueries(ctx, []*binlog.BinlogDMLEvent{singleSessionInsert(1)}))
+	// applier.db is nil: trigger DDL must use the lock owner, never the pool.
+	require.Nil(t, owner.applier.db)
+	require.NoError(t, owner.CreateTriggers(ctx))
+	require.NoError(t, owner.Rename(ctx))
+	require.NoError(t, owner.Close())
+}
+
+func TestSingleSessionTriggerCreationReturnsPartialFailure(t *testing.T) {
+	failure := errors.New("second CREATE response lost")
+	owner, _ := newSingleSessionTestOwner(t,
+		singleSessionStep{contains: "create /* gh-ost */ trigger `first_ght`"},
+		singleSessionStep{contains: "create /* gh-ost */ trigger `second_ght`", err: failure},
+		singleSessionStep{contains: "ROLLBACK"},
+		singleSessionStep{contains: "UNLOCK TABLES"},
+	)
+	c := owner.applier.migrationContext
+	c.TriggerSuffix = "_ght"
+	c.Triggers = []mysql.Trigger{{Name: "first"}, {Name: "second"}, {Name: "third"}}
+	require.ErrorIs(t, owner.CreateTriggers(context.Background()), failure)
+	require.False(t, owner.renamed)
+	require.NoError(t, owner.Close())
+}
+
+func TestSingleSessionEmptyTriggersDoNotIssueDDL(t *testing.T) {
+	owner, _ := newSingleSessionTestOwner(t,
+		singleSessionStep{contains: "ROLLBACK"},
+		singleSessionStep{contains: "UNLOCK TABLES"},
+	)
+	owner.applier.migrationContext.IncludeTriggers = true
+	require.NoError(t, owner.CreateTriggers(context.Background()))
+	require.NoError(t, owner.Close())
 }
 
 func TestSingleSessionBatchCommitBeforeCountersAndRename(t *testing.T) {

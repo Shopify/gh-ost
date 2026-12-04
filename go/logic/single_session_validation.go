@@ -28,14 +28,8 @@ func (mgtr *Migrator) validateSingleSessionCutOver() error {
 	if !strings.EqualFold(c.TableEngine, "InnoDB") {
 		return fmt.Errorf("--cut-over=single-session requires InnoDB; original table engine is %q", c.TableEngine)
 	}
-	if c.TestOnReplica || c.MigrateOnReplica || c.Revert {
-		return fmt.Errorf("--cut-over=single-session does not support test-on-replica, migrate-on-replica, or revert")
-	}
-	if c.IncludeTriggers || len(c.Triggers) != 0 {
-		return fmt.Errorf("--cut-over=single-session does not support triggers")
-	}
-	if c.SkipForeignKeyChecks || c.DiscardForeignKeys {
-		return fmt.Errorf("--cut-over=single-session does not support foreign-key check bypass or foreign-key removal")
+	if len(c.Triggers) != 0 && !c.IncludeTriggers {
+		return fmt.Errorf("--cut-over=single-session requires --include-triggers for original table triggers")
 	}
 	return nil
 }
@@ -56,15 +50,27 @@ func (mgtr *Migrator) validateSingleSessionCutOverTables(ctx context.Context) er
 		if tableType != "BASE TABLE" || !strings.EqualFold(engine, "InnoDB") {
 			return fmt.Errorf("single-session requires InnoDB base tables; %s is %s/%s", name, tableType, engine)
 		}
+		// CREATE TABLE LIKE omits outgoing foreign keys. With --discard-foreign-keys
+		// only the original may retain them; LOCK TABLES implicitly locks its
+		// referenced parents. Incoming references and ghost FKs remain unsupported.
+		allowOutgoing := c.DiscardForeignKeys && name == c.OriginalTableName
 		var foreignKeys, triggers int
-		if err := mgtr.applier.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM information_schema.key_column_usage WHERE (TABLE_SCHEMA = ? AND TABLE_NAME = ? AND REFERENCED_TABLE_NAME IS NOT NULL) OR (REFERENCED_TABLE_SCHEMA = ? AND REFERENCED_TABLE_NAME = ?)`, c.DatabaseName, name, c.DatabaseName, name).Scan(&foreignKeys); err != nil {
+		if err := mgtr.applier.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM information_schema.key_column_usage WHERE (TABLE_SCHEMA = ? AND TABLE_NAME = ? AND REFERENCED_TABLE_NAME IS NOT NULL AND ?) OR (REFERENCED_TABLE_SCHEMA = ? AND REFERENCED_TABLE_NAME = ?)`, c.DatabaseName, name, !allowOutgoing, c.DatabaseName, name).Scan(&foreignKeys); err != nil {
 			return err
 		}
 		if err := mgtr.applier.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM information_schema.triggers WHERE EVENT_OBJECT_SCHEMA = ? AND EVENT_OBJECT_TABLE = ?`, c.DatabaseName, name).Scan(&triggers); err != nil {
 			return err
 		}
-		if foreignKeys != 0 || triggers != 0 {
-			return fmt.Errorf("single-session does not support foreign keys or triggers on %s", name)
+		if foreignKeys != 0 {
+			return fmt.Errorf("single-session does not support foreign keys on %s", name)
+		}
+		if triggers != 0 {
+			if name != c.OriginalTableName {
+				return fmt.Errorf("single-session destination %s already has triggers; replay would fire them again", name)
+			}
+			if !c.IncludeTriggers {
+				return fmt.Errorf("single-session requires --include-triggers for triggers on %s", name)
+			}
 		}
 	}
 	return nil

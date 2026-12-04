@@ -35,6 +35,16 @@ TEST_MYSQL_IMAGE="mysql-server:8.0.16" ./script/docker-gh-ost-replica-tests up
 ./script/docker-gh-ost-replica-tests down
 ```
 
+Select a cut-over protocol with `-c`. The default is `atomic`. The replica test performs the real lock/rename sequence, then swaps the tables back before comparing their contents.
+
+```shell
+TEST_MYSQL_IMAGE=mysql:8.4 ./script/docker-gh-ost-replica-tests up
+./script/docker-gh-ost-replica-tests run -c single-session
+./script/docker-gh-ost-replica-tests down
+```
+
+Single-session cut-over requires MySQL 8.0.13 or newer. Cases requiring unsupported table features fail validation rather than falling back to atomic.
+
 Pass the `-t` flag to run the tests with a toxiproxy between gh-ost and the MySQL replica. This simulates network conditions where MySQL connections are closed unexpectedly.
 
 ```shell

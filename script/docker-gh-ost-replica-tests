@@ -7,10 +7,11 @@
 # Usage:
 #   docker-gh-ost-replica-tests up [-t]     start the containers
 #   docker-gh-ost-replica-tests down        remove the containers
-#   docker-gh-ost-replica-tests run [-t]    run replica tests on the containers
+#   docker-gh-ost-replica-tests run [-t] [-c MODE] [filter]    run replica tests
 #
 # Flags:
 #   -t      use a toxiproxy for replica connection to simulate dropped connections
+#   -c MODE select cut-over protocol for tests, default atomic
 
 set -euo pipefail
 
@@ -146,7 +147,7 @@ compose_setup() {
 }
 
 usage() {
-    echo "Usage: $(basename "$0") up|down|status|run [-t]" >&2
+    echo "Usage: $(basename "$0") up|down|status|run [-t] [-c MODE] [filter]" >&2
     exit 1
 }
 

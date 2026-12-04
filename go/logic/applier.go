@@ -795,7 +795,7 @@ func (apl *Applier) DropTriggersFromGhost() error {
 }
 
 // createTriggers creates the triggers on the applied host
-func (apl *Applier) createTriggers(tableName string) error {
+func (apl *Applier) createTriggers(ctx context.Context, tableName string, exec func(context.Context, string, ...interface{}) (gosql.Result, error)) error {
 	if len(apl.migrationContext.Triggers) > 0 {
 		for _, trigger := range apl.migrationContext.Triggers {
 			triggerName := apl.migrationContext.GetGhostTriggerName(trigger.Name)
@@ -813,7 +813,7 @@ func (apl *Applier) createTriggers(tableName string) error {
 				sql.EscapeName(apl.migrationContext.DatabaseName),
 				sql.EscapeName(tableName),
 			)
-			if _, err := sqlutils.ExecNoPrepare(apl.db, query); err != nil {
+			if _, err := exec(ctx, query); err != nil {
 				return err
 			}
 		}
@@ -824,7 +824,7 @@ func (apl *Applier) createTriggers(tableName string) error {
 
 // CreateTriggers creates the original triggers on applier host
 func (apl *Applier) CreateTriggersOnGhost() error {
-	err := apl.createTriggers(apl.migrationContext.GetGhostTableName())
+	err := apl.createTriggers(context.Background(), apl.migrationContext.GetGhostTableName(), apl.db.ExecContext)
 	return err
 }
 
@@ -1311,24 +1311,11 @@ func (apl *Applier) SwapTablesQuickAndBumpy() error {
 // RenameTablesRollback renames back both table: original back to ghost,
 // _old back to original. This is used by `--test-on-replica`
 func (apl *Applier) RenameTablesRollback() (renameError error) {
-	// Restoring tables to original names.
-	// We prefer the single, atomic operation:
-	query := fmt.Sprintf(`rename /* gh-ost */ table %s.%s to %s.%s, %s.%s to %s.%s`,
-		sql.EscapeName(apl.migrationContext.DatabaseName),
-		sql.EscapeName(apl.migrationContext.OriginalTableName),
-		sql.EscapeName(apl.migrationContext.DatabaseName),
-		sql.EscapeName(apl.migrationContext.GetGhostTableName()),
-		sql.EscapeName(apl.migrationContext.DatabaseName),
-		sql.EscapeName(apl.migrationContext.GetOldTableName()),
-		sql.EscapeName(apl.migrationContext.DatabaseName),
-		sql.EscapeName(apl.migrationContext.OriginalTableName),
-	)
-	apl.migrationContext.Log.Infof("Renaming back both tables")
-	if _, err := sqlutils.ExecNoPrepare(apl.db, query); err == nil {
+	if err := apl.renameTablesRollback(context.Background()); err == nil {
 		return nil
 	}
 	// But, if for some reason the above was impossible to do, we rename one by one.
-	query = fmt.Sprintf(`rename /* gh-ost */ table %s.%s to %s.%s`,
+	query := fmt.Sprintf(`rename /* gh-ost */ table %s.%s to %s.%s`,
 		sql.EscapeName(apl.migrationContext.DatabaseName),
 		sql.EscapeName(apl.migrationContext.OriginalTableName),
 		sql.EscapeName(apl.migrationContext.DatabaseName),
@@ -1351,6 +1338,26 @@ func (apl *Applier) RenameTablesRollback() (renameError error) {
 	return apl.migrationContext.Log.Errore(renameError)
 }
 
+// renameTablesRollback performs only the atomic swapback. Single-session uses
+// this without the legacy fallback: a lost reply must not trigger more renames.
+func (apl *Applier) renameTablesRollback(ctx context.Context) error {
+	// Restoring tables to original names.
+	// We prefer the single, atomic operation:
+	query := fmt.Sprintf(`rename /* gh-ost */ table %s.%s to %s.%s, %s.%s to %s.%s`,
+		sql.EscapeName(apl.migrationContext.DatabaseName),
+		sql.EscapeName(apl.migrationContext.OriginalTableName),
+		sql.EscapeName(apl.migrationContext.DatabaseName),
+		sql.EscapeName(apl.migrationContext.GetGhostTableName()),
+		sql.EscapeName(apl.migrationContext.DatabaseName),
+		sql.EscapeName(apl.migrationContext.GetOldTableName()),
+		sql.EscapeName(apl.migrationContext.DatabaseName),
+		sql.EscapeName(apl.migrationContext.OriginalTableName),
+	)
+	apl.migrationContext.Log.Infof("Renaming back both tables")
+	_, err := apl.db.ExecContext(ctx, query)
+	return err
+}
+
 // StopSlaveIOThread is applicable with --test-on-replica; it stops the IO thread, duh.
 // We need to keep the SQL thread active so as to complete processing received events,
 // and have them written to the binary log, so that we can then read them via streamer.
@@ -1367,10 +1374,14 @@ func (apl *Applier) StopSlaveIOThread() error {
 
 // StartSlaveIOThread is applicable with --test-on-replica
 func (apl *Applier) StartSlaveIOThread() error {
+	return apl.startSlaveIOThread(context.Background())
+}
+
+func (apl *Applier) startSlaveIOThread(ctx context.Context) error {
 	replicaTerm := mysql.ReplicaTermFor(apl.migrationContext.ApplierMySQLVersion, `slave`)
 	query := fmt.Sprintf("start /* gh-ost */ %s io_thread", replicaTerm)
 	apl.migrationContext.Log.Infof("Starting replication IO thread")
-	if _, err := sqlutils.ExecNoPrepare(apl.db, query); err != nil {
+	if _, err := apl.db.ExecContext(ctx, query); err != nil {
 		return err
 	}
 	apl.migrationContext.Log.Infof("Replication IO thread started")
@@ -1391,10 +1402,14 @@ func (apl *Applier) StopSlaveSQLThread() error {
 
 // StartSlaveSQLThread is applicable with --test-on-replica
 func (apl *Applier) StartSlaveSQLThread() error {
+	return apl.startSlaveSQLThread(context.Background())
+}
+
+func (apl *Applier) startSlaveSQLThread(ctx context.Context) error {
 	replicaTerm := mysql.ReplicaTermFor(apl.migrationContext.ApplierMySQLVersion, `slave`)
 	query := fmt.Sprintf("start /* gh-ost */ %s sql_thread", replicaTerm)
 	apl.migrationContext.Log.Infof("Verifying SQL thread is running")
-	if _, err := sqlutils.ExecNoPrepare(apl.db, query); err != nil {
+	if _, err := apl.db.ExecContext(ctx, query); err != nil {
 		return err
 	}
 	apl.migrationContext.Log.Infof("SQL thread started")
@@ -1420,10 +1435,14 @@ func (apl *Applier) StopReplication() error {
 
 // StartReplication is used by `--test-on-replica` on cut-over failure
 func (apl *Applier) StartReplication() error {
-	if err := apl.StartSlaveIOThread(); err != nil {
+	return apl.startReplication(context.Background())
+}
+
+func (apl *Applier) startReplication(ctx context.Context) error {
+	if err := apl.startSlaveIOThread(ctx); err != nil {
 		return err
 	}
-	if err := apl.StartSlaveSQLThread(); err != nil {
+	if err := apl.startSlaveSQLThread(ctx); err != nil {
 		return err
 	}
 	apl.migrationContext.Log.Infof("Replication started")

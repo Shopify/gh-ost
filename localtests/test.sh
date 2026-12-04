@@ -4,7 +4,7 @@
 # See https://github.com/github/gh-ost/tree/doc/local-tests.md
 #
 
-# Usage: localtests/test/sh [filter]
+# Usage: localtests/test.sh [-c atomic|single-session|two-step] [filter]
 # By default, runs all tests. Given filter, will only run tests matching given regep
 
 tests_path=$(dirname $0)
@@ -15,6 +15,7 @@ docker=false
 toxiproxy=false
 gtid=false
 storage_engine=innodb
+cut_over=atomic
 exec_command_file=/tmp/gh-ost-test.bash
 ghost_structure_output_file=/tmp/gh-ost-test.ghost.structure.sql
 orig_content_output_file=/tmp/gh-ost-test.orig.content.csv
@@ -34,13 +35,16 @@ test_timeout=120
 test_failure_log_tail_lines=50
 
 OPTIND=1
-while getopts "b:s:dtg" OPTION; do
+while getopts "b:s:c:dtg" OPTION; do
     case $OPTION in
     b)
         ghost_binary="$OPTARG"
         ;;
     s)
         storage_engine="$OPTARG"
+        ;;
+    c)
+        cut_over="$OPTARG"
         ;;
     t)
         toxiproxy=true
@@ -207,6 +211,7 @@ build_ghost_command() {
     --serve-socket-file=/tmp/gh-ost.test.sock \
     --initially-drop-socket-file \
     --test-on-replica \
+    --cut-over=${cut_over} \
     --default-retries=3 \
     --chunk-size=10 \
     --verbose \

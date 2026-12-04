@@ -840,6 +840,9 @@ func (mgtr *Migrator) cutOverOperationWithMetrics(retrier func(func() error, ...
 }
 
 func (mgtr *Migrator) handleCutOverResult(cutOverError error) (err error) {
+	if mgtr.migrationContext.CutOverType == base.CutOverSingleSession {
+		return mgtr.handleSingleSessionCutOverResult(cutOverError)
+	}
 	if mgtr.migrationContext.TestOnReplica {
 		// We're merely testing, we don't want to keep this state. Rollback the renames as possible
 		mgtr.applier.RenameTablesRollback()
@@ -975,7 +978,10 @@ func (mgtr *Migrator) cutOver() (err error) {
 	default:
 		return mgtr.migrationContext.Log.Fatalf("Unknown cut-over type: %d; should never get here!", mgtr.migrationContext.CutOverType)
 	}
-	mgtr.handleCutOverResult(err)
+	cleanupErr := mgtr.handleCutOverResult(err)
+	if mgtr.migrationContext.CutOverType == base.CutOverSingleSession {
+		return errors.Join(err, cleanupErr)
+	}
 	return err
 }
 
@@ -2094,6 +2100,11 @@ func (mgtr *Migrator) executeWriteFuncs() error {
 }
 
 func (mgtr *Migrator) executeDMLWriteFuncs() error {
+	if mgtr.migrationContext.CutOverType == base.CutOverSingleSession {
+		// Revert has no row-copy producer. Use the same exclusive writer so it
+		// accepts cut-over requests and stops immediately after the rename.
+		return mgtr.executeWriteFuncs()
+	}
 	if mgtr.migrationContext.Noop {
 		mgtr.migrationContext.Log.Debugf("Noop operation; not really executing DML write funcs")
 		return nil

@@ -186,6 +186,27 @@ func TestSingleSessionWriterStopsImmediatelyAfterCutOver(t *testing.T) {
 	// No throttler/SQL connection exists: touching either would fail the test.
 	require.NoError(t, m.executeWriteFuncs())
 	require.Len(t, m.applyEventsQueue, 1)
+	require.NoError(t, m.executeDMLWriteFuncs(), "Revert must stop its writer after the same cut-over flag")
+	require.Len(t, m.applyEventsQueue, 1)
+}
+
+func TestSingleSessionRevertWriterAcceptsCutOverRequest(t *testing.T) {
+	m := newSingleSessionDrainMigrator(t)
+	m.migrationContext.Revert = true
+	m.singleSessionRequests = make(chan chan error, 1)
+	result := make(chan error, 1)
+	m.singleSessionRequests <- result
+	failure := errors.New("abort before acquiring owner")
+	m.singleSessionHooks = &singleSessionMigratorHooks{beforeLock: func() { m.abort(failure) }}
+	// No SQL or throttler: the Revert writer must enter the cut-over handoff
+	// before normal event processing, then exit when the attempt aborts.
+	require.ErrorIs(t, m.executeDMLWriteFuncs(), failure)
+	select {
+	case err := <-result:
+		require.ErrorIs(t, err, failure)
+	default:
+		t.Fatal("Revert writer did not return the cut-over result")
+	}
 }
 
 func TestSingleSessionAcceptedHandoffWaitsForOwnerCleanupAfterCancellation(t *testing.T) {
@@ -208,4 +229,101 @@ func TestSingleSessionHandoffCancellationDoesNotStartAnAttempt(t *testing.T) {
 	m := newSingleSessionDrainMigrator(t)
 	m.migrationContext.CancelContext()
 	require.ErrorIs(t, m.singleSessionCutOver(), context.Canceled)
+}
+
+func TestSingleSessionReplicaCutOverCleanup(t *testing.T) {
+	failure := errors.New("known cut-over failure")
+	swapbackFailure := errors.New("swapback response lost")
+	startFailure := errors.New("start replication failed")
+	for _, tc := range []struct {
+		name       string
+		cutOverErr error
+		renamed    bool
+		cancelled  bool
+		skipStop   bool
+		steps      []singleSessionStep
+		cleanupErr error
+		retries    int64
+	}{
+		{
+			name: "success swaps back without restarting replication", renamed: true,
+			steps: []singleSessionStep{{contains: "rename /* gh-ost */ table `testdb`.`items` to `testdb`.`_items_gho`, `testdb`.`_items_del` to `testdb`.`items`"}},
+		},
+		{
+			name: "lock rejection restarts without renaming", cutOverErr: failure,
+			steps: []singleSessionStep{{contains: "start /* gh-ost */ replica io_thread"}, {contains: "start /* gh-ost */ replica sql_thread"}},
+		},
+		{
+			name: "unknown commit restarts even after abort", cutOverErr: errors.Join(ErrSingleSessionIndeterminate, failure), cancelled: true,
+			steps: []singleSessionStep{{contains: "start /* gh-ost */ replica io_thread"}, {contains: "start /* gh-ost */ replica sql_thread"}},
+		},
+		{
+			name: "unknown rename neither swaps nor restarts", cutOverErr: errors.Join(errSingleSessionRenameIndeterminate, ErrSingleSessionIndeterminate), cancelled: true,
+		},
+		{
+			name: "confirmed rename with cleanup failure swaps then restarts", cutOverErr: failure, renamed: true, cancelled: true,
+			steps: []singleSessionStep{{contains: "rename /* gh-ost */ table"}, {contains: "start /* gh-ost */ replica io_thread"}, {contains: "start /* gh-ost */ replica sql_thread"}},
+		},
+		{
+			name: "swapback failure aborts without fallback or restart", renamed: true, cleanupErr: swapbackFailure,
+			steps: []singleSessionStep{{contains: "rename /* gh-ost */ table", err: swapbackFailure}},
+		},
+		{
+			name: "restart failure is returned", cutOverErr: failure, cleanupErr: startFailure,
+			steps: []singleSessionStep{{contains: "start /* gh-ost */ replica io_thread", err: startFailure}},
+		},
+		{
+			name: "skip replica stop also skips restart", cutOverErr: failure, skipStop: true,
+		},
+		{
+			name: "transient restart error retries after abort", cutOverErr: failure, cancelled: true, retries: 2,
+			steps: []singleSessionStep{{contains: "start /* gh-ost */ replica io_thread", err: startFailure}, {contains: "start /* gh-ost */ replica io_thread"}, {contains: "start /* gh-ost */ replica sql_thread"}},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := newSingleSessionDrainMigrator(t)
+			c := m.migrationContext
+			c.DatabaseName, c.OriginalTableName = "testdb", "items"
+			c.ApplierMySQLVersion = "8.4.7"
+			c.SetDefaultNumRetries(1)
+			if tc.retries > 0 {
+				c.SetDefaultNumRetries(tc.retries)
+			}
+			c.TestOnReplica = true
+			c.TestOnReplicaSkipReplicaStop = tc.skipStop
+			if tc.renamed {
+				atomic.StoreInt64(&c.CutOverCompleteFlag, 1)
+			}
+			if tc.cancelled {
+				m.abort(tc.cutOverErr)
+			}
+			for i := range tc.steps {
+				tc.steps[i].check = func(ctx context.Context, _ []driver.NamedValue) {
+					require.NoError(t, ctx.Err(), "cleanup must survive migration cancellation")
+					_, bounded := ctx.Deadline()
+					require.True(t, bounded, "cleanup SQL needs a deadline")
+				}
+			}
+			d := &singleSessionDriver{t: t, steps: tc.steps}
+			m.applier.db = gosql.OpenDB(d)
+			t.Cleanup(func() { require.NoError(t, m.applier.db.Close()) })
+			err := m.handleCutOverResult(tc.cutOverErr)
+			require.ErrorIs(t, err, tc.cleanupErr)
+			require.Empty(t, d.steps)
+			if tc.cleanupErr != nil {
+				require.ErrorIs(t, m.checkAbort(), tc.cleanupErr, "cleanup failure must not retry a completed cut-over")
+			}
+			if tc.cancelled && tc.cleanupErr == nil {
+				require.ErrorIs(t, m.checkAbort(), tc.cutOverErr, "restarting replication must not revive the ghost writer")
+			}
+		})
+	}
+}
+
+func TestSingleSessionMigrateOnReplicaDoesNotSwapBack(t *testing.T) {
+	m := newSingleSessionDrainMigrator(t)
+	m.migrationContext.MigrateOnReplica = true
+	atomic.StoreInt64(&m.migrationContext.CutOverCompleteFlag, 1)
+	// No database: migrating on a replica uses the same completed swap as master.
+	require.NoError(t, m.handleCutOverResult(nil))
 }

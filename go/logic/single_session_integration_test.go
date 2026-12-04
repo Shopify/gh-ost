@@ -143,16 +143,23 @@ func testSingleSessionMigrate(t *testing.T, image string) {
 	config, err := getTestConnectionConfig(ctx, container)
 	require.NoError(t, err)
 
-	for _, scenario := range []string{"success", "queued-writer", "success-gtid-strict", "resume", "ghost-reader-retry", "replay-rollback", "rename-response-lost", "rename-rejected-retry"} {
+	for _, scenario := range []string{"success", "queued-writer", "queued-writer-triggers", "success-gtid-strict", "resume", "ghost-reader-retry", "replay-rollback", "rename-response-lost", "rename-rejected-retry", "rename-rejected-triggers", "trigger-create-rejected"} {
 		t.Run(scenario, func(t *testing.T) {
 			testCtx, testCancel := context.WithTimeout(ctx, 50*time.Second)
 			defer testCancel()
-			for _, table := range []string{"testing", "_testing_gho", "_testing_del", "_testing_ghc", "_testing_ghk"} {
+			for _, table := range []string{"testing", "_testing_gho", "_testing_del", "_testing_ghc", "_testing_ghk", "testing_audit"} {
 				_, err := db.ExecContext(testCtx, "DROP TABLE IF EXISTS "+table)
 				require.NoError(t, err)
 			}
 			_, err := db.ExecContext(testCtx, "CREATE TABLE testing (id INT PRIMARY KEY, payload VARCHAR(64) NOT NULL) ENGINE=InnoDB")
 			require.NoError(t, err)
+			withTriggers := scenario == "queued-writer-triggers" || scenario == "rename-rejected-triggers" || scenario == "trigger-create-rejected"
+			if withTriggers {
+				_, err = db.ExecContext(testCtx, "CREATE TABLE testing_audit (id INT NOT NULL) ENGINE=InnoDB")
+				require.NoError(t, err)
+				_, err = db.ExecContext(testCtx, "CREATE TRIGGER testing_insert AFTER INSERT ON testing FOR EACH ROW INSERT INTO testing_audit VALUES (NEW.id)")
+				require.NoError(t, err)
+			}
 			values := make([]string, 256)
 			for i := range values {
 				values[i] = fmt.Sprintf("(%d,'seed-%d')", i+1, i+1)
@@ -161,6 +168,8 @@ func testSingleSessionMigrate(t *testing.T, image string) {
 			require.NoError(t, err)
 
 			mc := singleSessionTestContext(t, config)
+			mc.IncludeTriggers = withTriggers
+			mc.TriggerSuffix = "_ghost"
 			strictGTID := scenario == "success-gtid-strict"
 			mc.UseGTIDs = strictGTID
 			mc.PanicOnWarnings = strictGTID
@@ -169,7 +178,7 @@ func testSingleSessionMigrate(t *testing.T, image string) {
 			var queuedWriter *gosql.Conn
 			var queuedWriterID int64
 			queuedWriteDone := make(chan error, 1)
-			if scenario == "queued-writer" {
+			if strings.HasPrefix(scenario, "queued-writer") {
 				queuedWriter, err = db.Conn(testCtx)
 				require.NoError(t, err)
 				defer func() { testCancel(); _ = queuedWriter.Close() }()
@@ -266,7 +275,7 @@ func testSingleSessionMigrate(t *testing.T, image string) {
 						return nil
 					},
 					renameResult: func(err error) error {
-						if scenario == "rename-rejected-retry" && err != nil {
+						if strings.HasPrefix(scenario, "rename-rejected") && err != nil {
 							renameRejections.Add(1)
 						}
 						if scenario == "rename-response-lost" && err == nil {
@@ -296,8 +305,11 @@ func testSingleSessionMigrate(t *testing.T, image string) {
 						if hookErr != nil {
 							return
 						}
-						if scenario == "rename-rejected-retry" {
+						if strings.HasPrefix(scenario, "rename-rejected") {
 							_, hookErr = db.ExecContext(testCtx, "CREATE TABLE _testing_del (collision INT PRIMARY KEY) ENGINE=InnoDB")
+						}
+						if scenario == "trigger-create-rejected" {
+							_, hookErr = db.ExecContext(testCtx, "CREATE TRIGGER testing_insert_ghost BEFORE INSERT ON testing_audit FOR EACH ROW SET @trigger_collision=1")
 						}
 						if scenario == "ghost-reader-retry" {
 							ghostReader, hookErr = db.BeginTx(testCtx, nil)
@@ -363,6 +375,26 @@ func testSingleSessionMigrate(t *testing.T, image string) {
 			require.NoError(t, readErr)
 
 			switch scenario {
+			case "rename-rejected-triggers", "trigger-create-rejected":
+				require.Error(t, err)
+				require.NotErrorIs(t, err, ErrSingleSessionIndeterminate)
+				require.Equal(t, int32(1), attempts.Load(), "never retry replay after attempting trigger installation")
+				require.False(t, stored.IsCutover)
+				require.Equal(t, singleSessionRows(t, testCtx, db, "testing"), singleSessionRows(t, testCtx, db, "_testing_gho"))
+				var guard string
+				require.NoError(t, db.QueryRowContext(testCtx, "SELECT value FROM _testing_ghc WHERE hint=?", singleSessionRecoveryHint).Scan(&guard))
+				require.Equal(t, "in-progress", guard)
+				var triggers, inserts int
+				require.NoError(t, db.QueryRowContext(testCtx, "SELECT COUNT(*) FROM information_schema.triggers WHERE EVENT_OBJECT_SCHEMA=? AND EVENT_OBJECT_TABLE='_testing_gho'", testMysqlDatabase).Scan(&triggers))
+				if scenario == "rename-rejected-triggers" {
+					require.Equal(t, 1, triggers, "trigger installation must precede RENAME")
+					require.Equal(t, int32(1), renameRejections.Load())
+				} else {
+					require.Zero(t, triggers)
+					require.ErrorContains(t, err, "Trigger already exists")
+				}
+				require.NoError(t, db.QueryRowContext(testCtx, "SELECT COUNT(*) FROM testing_audit").Scan(&inserts))
+				require.Equal(t, 259, inserts, "locked replay must not fire copied triggers")
 			case "replay-rollback":
 				require.ErrorContains(t, err, injected.Error())
 				require.True(t, uncommittedInsertVisible, "fault injection must follow a real executed DML statement")
@@ -440,6 +472,12 @@ func testSingleSessionMigrate(t *testing.T, image string) {
 				var wrongDefaults int
 				require.NoError(t, db.QueryRowContext(testCtx, "SELECT COUNT(*) FROM testing WHERE added <> 73").Scan(&wrongDefaults))
 				require.Zero(t, wrongDefaults)
+				if withTriggers {
+					var inserts, queuedInserts int
+					require.NoError(t, db.QueryRowContext(testCtx, "SELECT COUNT(*), SUM(id=9000) FROM testing_audit").Scan(&inserts, &queuedInserts))
+					require.Equal(t, 260, inserts, "seed, three workload inserts, and queued insert must fire exactly once; copying/replay must not fire triggers")
+					require.Equal(t, 1, queuedInserts, "queued write must fire the migrated trigger")
+				}
 				require.True(t, stored.IsCutover)
 				require.Greater(t, stored.Id, seed.Id)
 				require.True(t, seed.LastTrxCoords.SmallerThan(stored.LastTrxCoords))

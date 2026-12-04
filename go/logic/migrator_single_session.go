@@ -15,6 +15,68 @@ import (
 
 const singleSessionRecoveryHint = "single-session-cutover"
 
+// An unknown COMMIT cannot change table names; an unknown RENAME can. Replica
+// cleanup must distinguish them before deciding whether it can restart safely.
+var errSingleSessionRenameIndeterminate = errors.New("single-session rename outcome is indeterminate")
+
+func (mgtr *Migrator) handleSingleSessionCutOverResult(cutOverError error) error {
+	if !mgtr.migrationContext.TestOnReplica {
+		return nil
+	}
+	if errors.Is(cutOverError, errSingleSessionRenameIndeterminate) {
+		// The durable guard and abort retain artifacts for manual resolution.
+		// Neither blindly swapping back nor restarting replication is safe.
+		return nil
+	}
+	if atomic.LoadInt64(&mgtr.migrationContext.CutOverCompleteFlag) != 0 {
+		ctx, cancel := context.WithTimeout(context.Background(), singleSessionCleanupTimeout)
+		defer cancel()
+		if err := mgtr.applier.renameTablesRollback(ctx); err != nil {
+			err = mgtr.singleSessionRecoveryError(fmt.Errorf("replica swapback failed; replication remains stopped: %w", err))
+			mgtr.abort(err)
+			return err
+		}
+	}
+	if cutOverError == nil {
+		// Match atomic test-on-replica: restored names, replication still stopped
+		// so the runner can compare original and ghost contents.
+		return nil
+	}
+	// A rejected or unattempted RENAME leaves the source names untouched. Even
+	// an unknown COMMIT only affects the ghost; restart source replication while
+	// the migration remains aborted to prevent replay of consumed events.
+	if err := mgtr.hooksExecutor.OnStartReplication(); err != nil {
+		mgtr.abort(err)
+		return err
+	}
+	if mgtr.migrationContext.TestOnReplicaSkipReplicaStop {
+		mgtr.migrationContext.Log.Warningf("--test-on-replica-skip-replica-stop enabled, we are not starting replication.")
+		return nil
+	}
+	// Preserve restart retries, but do not use retryOperation: it refuses to
+	// run after abort. Bound cleanup independently of the migration context.
+	ctx, cancel := context.WithTimeout(context.Background(), singleSessionCleanupTimeout)
+	defer cancel()
+	var restartErr error
+restart:
+	for attempt := int64(0); attempt < mgtr.migrationContext.MaxRetries(); attempt++ {
+		if attempt > 0 {
+			select {
+			case <-ctx.Done():
+				restartErr = errors.Join(restartErr, ctx.Err())
+				break restart
+			case <-time.After(time.Second):
+			}
+		}
+		if restartErr = mgtr.applier.startReplication(ctx); restartErr == nil {
+			return nil
+		}
+	}
+	restartErr = fmt.Errorf("restarting replication after single-session cut-over failure: %w", restartErr)
+	mgtr.abort(restartErr)
+	return restartErr
+}
+
 // Test hooks execute on the exclusive writer, including failed after lock cleanup
 // and before normal queue processing resumes. Production leaves these nil.
 type singleSessionMigratorHooks struct {
@@ -161,11 +223,22 @@ func (mgtr *Migrator) runSingleSessionCutOver() (err error) {
 		terminal = terminal || (mgtr.singleSessionGuardNeedsRecovery && mgtr.migrationContext.Checkpoint) || mgtr.checkAbort() != nil
 		return err
 	}
+	if mgtr.migrationContext.IncludeTriggers && len(mgtr.migrationContext.Triggers) > 0 {
+		// CREATE TRIGGER may partially succeed or lose its response. Once it is
+		// attempted, never resume replay through a possibly trigger-bearing ghost.
+		terminal = true
+		if err = session.CreateTriggers(ctx); err != nil {
+			return err
+		}
+	}
 	mgtr.migrationContext.RenameTablesStartTime = time.Now()
 	err = session.Rename(ctx)
 	mgtr.migrationContext.RenameTablesEndTime = time.Now()
 	if err != nil {
-		terminal = errors.Is(err, ErrSingleSessionIndeterminate)
+		if errors.Is(err, ErrSingleSessionIndeterminate) {
+			terminal = true
+			err = errors.Join(errSingleSessionRenameIndeterminate, err)
+		}
 		return err
 	}
 	// Stop the writer before releasing ownership, not later on the orchestration
