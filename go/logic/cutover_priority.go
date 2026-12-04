@@ -46,11 +46,11 @@ func setCutOverThreadPoolPriority(ctx context.Context, conn *gosql.Conn) (func()
 	if err != nil {
 		return nil, err
 	}
+	defer rows.Close()
 	variables := make(map[string]string)
 	for rows.Next() {
 		var name, value string
 		if err := rows.Scan(&name, &value); err != nil {
-			rows.Close()
 			return nil, err
 		}
 		variables[strings.ToLower(name)] = value
@@ -71,7 +71,7 @@ func setCutOverThreadPoolPriority(ctx context.Context, conn *gosql.Conn) (func()
 		return nil, err
 	}
 	return func() error {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
 		_, err := conn.ExecContext(ctx, "SET SESSION thread_pool_high_prio_mode = ?", mode)
 		return err
