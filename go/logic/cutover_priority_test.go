@@ -5,11 +5,22 @@ import (
 	gosql "database/sql"
 	"database/sql/driver"
 	"errors"
+	"fmt"
 	"io"
 	"testing"
 
+	"github.com/github/gh-ost/go/base"
 	"github.com/stretchr/testify/require"
 )
+
+type cutOverPriorityLogger struct {
+	base.Logger
+	messages []string
+}
+
+func (l *cutOverPriorityLogger) Infof(format string, args ...interface{}) {
+	l.messages = append(l.messages, fmt.Sprintf(format, args...))
+}
 
 type cutOverPriorityConnector struct {
 	variables                              map[string]string
@@ -97,6 +108,8 @@ func TestCutOverThreadPoolPriorityAndRestoration(t *testing.T) {
 			db.SetMaxOpenConns(1)
 			apl := NewApplier(newTestMigrationContext())
 			apl.db = db
+			logger := &cutOverPriorityLogger{Logger: apl.migrationContext.Log}
+			apl.migrationContext.Log = logger
 			for attempt := 0; attempt < 2; attempt++ {
 				tx, cleanup, err := apl.beginCutOverTransaction()
 				require.NoError(t, err)
@@ -112,6 +125,14 @@ func TestCutOverThreadPoolPriorityAndRestoration(t *testing.T) {
 				} else {
 					require.Empty(t, session.statements)
 				}
+			}
+			if tc.wantSet {
+				require.Equal(t, []string{
+					"Enabled thread_pool_high_prio_mode=statements for atomic cut-over session (previous value: " + tc.mode + ")",
+					"Enabled thread_pool_high_prio_mode=statements for atomic cut-over session (previous value: " + tc.mode + ")",
+				}, logger.messages)
+			} else {
+				require.Empty(t, logger.messages)
 			}
 			require.Len(t, connector.connections, 1, "cleanup must release the connection back to the pool")
 		})
@@ -158,6 +179,8 @@ func TestCutOverPriorityErrors(t *testing.T) {
 			defer db.Close()
 			apl := NewApplier(newTestMigrationContext())
 			apl.db = db
+			logger := &cutOverPriorityLogger{Logger: apl.migrationContext.Log}
+			apl.migrationContext.Log = logger
 			tx, cleanup, err := apl.beginCutOverTransaction()
 			if failure == "restore" {
 				require.NoError(t, err)
@@ -166,6 +189,9 @@ func TestCutOverPriorityErrors(t *testing.T) {
 				require.ErrorIs(t, err, sentinel)
 				require.Nil(t, tx)
 				require.Nil(t, cleanup)
+			}
+			if failure == "query" || failure == "set" {
+				require.Empty(t, logger.messages, "failed setup must not log enabled priority")
 			}
 			if failure != "begin" {
 				require.True(t, connector.connections[0].closed, "failed initialization/restoration must discard the session")

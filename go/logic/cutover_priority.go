@@ -16,7 +16,7 @@ func (apl *Applier) beginCutOverTransaction() (*gosql.Tx, func(), error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	restore, err := setCutOverThreadPoolPriority(ctx, conn)
+	restore, err := apl.setCutOverThreadPoolPriority(ctx, conn)
 	if err != nil {
 		conn.Raw(func(any) error { return driver.ErrBadConn })
 		conn.Close()
@@ -40,7 +40,7 @@ func (apl *Applier) beginCutOverTransaction() (*gosql.Tx, func(), error) {
 	return tx, func() { tx.Rollback(); cleanupConnection() }, nil
 }
 
-func setCutOverThreadPoolPriority(ctx context.Context, conn *gosql.Conn) (func() error, error) {
+func (apl *Applier) setCutOverThreadPoolPriority(ctx context.Context, conn *gosql.Conn) (func() error, error) {
 	noop := func() error { return nil }
 	rows, err := conn.QueryContext(ctx, "SHOW SESSION VARIABLES WHERE Variable_name IN ('thread_handling', 'thread_pool_high_prio_mode')")
 	if err != nil {
@@ -70,6 +70,7 @@ func setCutOverThreadPoolPriority(ctx context.Context, conn *gosql.Conn) (func()
 	if _, err := conn.ExecContext(ctx, "SET SESSION thread_pool_high_prio_mode = 'statements'"); err != nil {
 		return nil, err
 	}
+	apl.migrationContext.Log.Infof("Enabled thread_pool_high_prio_mode=statements for atomic cut-over session (previous value: %s)", mode)
 	return func() error {
 		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
