@@ -931,6 +931,58 @@ func (suite *ApplierTestSuite) TestAtomicCutOverChecksRenameBeforeKillingIt() {
 	suite.requireTablesSwapped()
 }
 
+// A KILL that gets no answer, e.g. from a server that stopped answering, must not keep the
+// table locked: it is given up at the end of the grace period, the lock is released on the
+// lock session's own connection, and the RENAME's connection is marked to be discarded, since
+// the KILL may still arrive later.
+func (suite *ApplierTestSuite) TestAtomicCutOverBoundsKillThatGetsNoAnswer() {
+	defer func(old time.Duration) { killedRenameGracePeriod = old }(killedRenameGracePeriod)
+	killedRenameGracePeriod = 300 * time.Millisecond
+	defer func(old func(context.Context, *gosql.Conn, string) error) { execKill = old }(execKill)
+	execKill = func(ctx context.Context, _ *gosql.Conn, _ string) error {
+		<-ctx.Done()
+		return ctx.Err()
+	}
+
+	h := suite.lockForCutOver(10, nil)
+	releaseGhost := suite.startRenameBehindGhostReader(h)
+	defer releaseGhost()
+
+	start := time.Now()
+	h.okToUnlockTable <- &AtomicCutOverRenameHandoff{Abort: true}
+	suite.Require().NoError(h.waitUnlocked())
+	suite.Require().GreaterOrEqual(time.Since(start), killedRenameGracePeriod)
+	suite.Require().Less(time.Since(start), 2*time.Second)
+	suite.requireHandoffOutcome(h, metrics.RenameHandoffKillTimedOut)
+	suite.Require().True(h.rename.discard.Load())
+
+	// Not killed, the RENAME goes ahead once the ghost table is released: the accepted cost of
+	// a KILL that cannot be confirmed.
+	releaseGhost()
+	suite.Require().NoError(h.waitRenamed(5 * time.Second))
+}
+
+// When a KILL may still arrive after the lock session is done, the RENAME's connection is
+// closed rather than given back to the pool, so that a late KILL cannot interrupt unrelated
+// work on a reused session.
+func (suite *ApplierTestSuite) TestAtomicCutOverDiscardsRenameConnectionWhenKillMayStillArrive() {
+	h := suite.startAtomicCutOver(1)
+
+	var mysqlErr *drivermysql.MySQLError
+	suite.Require().ErrorAs(h.waitRenamed(5*time.Second), &mysqlErr)
+	h.waitRenameReturned()
+	// As the lock session does after a KILL timed out.
+	h.rename.discardSession()
+
+	h.okToUnlockTable <- &AtomicCutOverRenameHandoff{Abort: true}
+	suite.Require().NoError(h.waitUnlocked())
+	suite.Require().Eventually(func() bool {
+		var count int
+		suite.Require().NoError(suite.db.QueryRow("SELECT COUNT(*) FROM information_schema.processlist WHERE id = ?", h.renameSessionId).Scan(&count))
+		return count == 0
+	}, 5*time.Second, 50*time.Millisecond, "the RENAME's connection was given back to the pool")
+}
+
 // An aborted cut-over attempt has failed as far as the migrator is concerned, so the RENAME
 // must not run, even if it could take the original table: it is killed without checking.
 func (suite *ApplierTestSuite) TestAtomicCutOverKillsRenameOnAbort() {
