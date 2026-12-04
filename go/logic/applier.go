@@ -106,6 +106,22 @@ type rowQuerier interface {
 	QueryRowContext(ctx context.Context, query string, args ...any) *gosql.Row
 }
 
+// notFoundError is returned by a cut-over check that ran, but did not find what it looked for.
+type notFoundError struct{ what string }
+
+func (e notFoundError) Error() string { return "cannot find " + e.what }
+
+// isRetryableCheckError reports whether a cut-over check that failed with err can succeed when
+// repeated on the same connection: it ran but found nothing yet, or the server returned an
+// error, e.g. on reaching MAX_EXECUTION_TIME. Any other failure means that the client gave up
+// on the query, or that the connection is broken: the driver then closes the connection, and
+// a reserved connection is not replaced, so no later check on it can succeed.
+func isRetryableCheckError(err error) bool {
+	var notFound notFoundError
+	var mysqlErr *drivermysql.MySQLError
+	return errors.As(err, &notFound) || errors.As(err, &mysqlErr)
+}
+
 // AtomicCutOverRenameHandoff tells the session holding the atomic cut-over lock that it may
 // release the lock, once it has made sure the RENAME takes the original table before any
 // queued DML, or cannot run at all.
@@ -1760,7 +1776,7 @@ func (apl *Applier) ExpectProcess(ctx context.Context, conn rowQuerier, sessionI
 	var found int
 	err := conn.QueryRowContext(ctx, fmt.Sprintf(query, serverTimeoutMillis), sessionId, stateHint, infoHint).Scan(&found)
 	if errors.Is(err, gosql.ErrNoRows) {
-		return fmt.Errorf("cannot find process %d. Hints: %s, %s", sessionId, stateHint, infoHint)
+		return notFoundError{fmt.Sprintf("process %d. Hints: %s, %s", sessionId, stateHint, infoHint)}
 	}
 	return err
 }
@@ -1990,6 +2006,7 @@ func (apl *Applier) AtomicCutOverMagicLock(sessionIdChan chan int64, tableLocked
 //     lock_wait_timeout: there is nothing to hand over, so the lock must be released right
 //     away;
 //   - the RENAME lost its connection, or the deadline passed, or the migration was aborted,
+//     or checking failed in a way that repeating cannot fix (see isRetryableCheckError),
 //     without either of the above: the RENAME session is killed, so that it cannot run after
 //     DML has reached the original table.
 //
@@ -2020,7 +2037,7 @@ func (apl *Applier) handOverLockToRename(killConn *gosql.Conn, checks rowQuerier
 			return metrics.RenameHandoffConfirmed
 		}
 		untilDeadline := time.Until(deadline)
-		if untilDeadline <= 0 || ctx.Err() != nil {
+		if untilDeadline <= 0 || ctx.Err() != nil || !isRetryableCheckError(lastErr) {
 			break
 		}
 		pause := time.NewTimer(min(pollInterval, untilDeadline))
@@ -2033,8 +2050,11 @@ func (apl *Applier) handOverLockToRename(killConn *gosql.Conn, checks rowQuerier
 		pollInterval = min(2*pollInterval, renameMetadataLockMaxPollInterval)
 	}
 	when := "by its deadline"
-	if ctx.Err() != nil {
+	switch {
+	case ctx.Err() != nil:
 		when = "before the migration was aborted"
+	case !isRetryableCheckError(lastErr):
+		when = "as checking failed"
 	}
 	apl.migrationContext.Log.Errorf("Could not confirm that rename session %d is pending lock on the original table %s (last check: %v); killing it before releasing the lock", sessionId, when, lastErr)
 	return apl.killRenameSession(killConn, rename)
@@ -2494,7 +2514,7 @@ func (apl *Applier) ExpectMetadataLock(ctx context.Context, conn rowQuerier, ses
 	var ownerThreadId int64
 	err := conn.QueryRowContext(ctx, query, apl.migrationContext.DatabaseName, apl.migrationContext.OriginalTableName, sessionId).Scan(&ownerThreadId)
 	if errors.Is(err, gosql.ErrNoRows) {
-		return fmt.Errorf("cannot find PENDING metadata lock on original table: `%s`.`%s`", apl.migrationContext.DatabaseName, apl.migrationContext.OriginalTableName)
+		return notFoundError{fmt.Sprintf("PENDING metadata lock on original table: `%s`.`%s`", apl.migrationContext.DatabaseName, apl.migrationContext.OriginalTableName)}
 	}
 	return err
 }
