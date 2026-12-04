@@ -41,6 +41,8 @@ type CutOver int
 const (
 	CutOverAtomic CutOver = iota
 	CutOverTwoStep
+	// CutOverSingleSession is an opt-in cut-over for MySQL 8.0.13 and newer.
+	CutOverSingleSession
 )
 
 type ThrottleReasonHint string

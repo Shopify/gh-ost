@@ -88,6 +88,9 @@ type Applier struct {
 	dmlUpdateQueryBuilder        *sql.DMLUpdateQueryBuilder
 	checkpointInsertQueryBuilder *sql.CheckpointInsertQueryBuilder
 
+	// Test-only hooks must be installed before the migration starts.
+	singleSessionHooks *singleSessionApplierHooks
+
 	migrationLockConn *gosql.Conn
 	migrationLockDB   *gosql.DB
 	migrationLockName string
@@ -1762,7 +1765,7 @@ func (apl *Applier) buildDMLEventQuery(dmlEvent *binlog.BinlogDMLEvent) []*dmlBu
 // interleaved after each statement to detect warnings from any statement in the batch.
 // This is used when PanicOnWarnings is enabled to ensure warnings from middle statements
 // are not lost (SHOW WARNINGS only shows warnings from the last statement in a multi-statement batch).
-func (apl *Applier) executeBatchWithWarningChecking(ctx context.Context, tx *gosql.Tx, buildResults []*dmlBuildResult) (int64, error) {
+func (apl *Applier) executeBatchWithWarningChecking(ctx context.Context, tx dmlQueryer, buildResults []*dmlBuildResult) (int64, error) {
 	// Build query with interleaved SHOW WARNINGS: stmt1; SHOW WARNINGS; stmt2; SHOW WARNINGS; ...
 	var queryBuilder strings.Builder
 	args := make([]interface{}, 0)
@@ -1859,6 +1862,82 @@ func (apl *Applier) executeBatchWithWarningChecking(ctx context.Context, tx *gos
 	return totalDelta, nil
 }
 
+// dmlQueryer is implemented by both sql.Tx and the pinned lock owner.
+type dmlQueryer interface {
+	QueryContext(context.Context, string, ...interface{}) (*gosql.Rows, error)
+}
+
+// executeDMLEventBatch shares SQL construction, conversions, warning checks and
+// affected-row accounting. The caller owns transaction boundaries and counters.
+func (apl *Applier) executeDMLEventBatch(ctx context.Context, conn *gosql.Conn, queryer dmlQueryer, dmlEvents []*binlog.BinlogDMLEvent) (totalDelta int64, err error) {
+	buildResults := make([]*dmlBuildResult, 0, len(dmlEvents))
+	nArgs := 0
+	for _, dmlEvent := range dmlEvents {
+		for _, buildResult := range apl.buildDMLEventQuery(dmlEvent) {
+			if buildResult.err != nil {
+				return 0, buildResult.err
+			}
+			nArgs += len(buildResult.args)
+			buildResults = append(buildResults, buildResult)
+		}
+	}
+
+	// When PanicOnWarnings is enabled, we need to check warnings after each statement
+	// in the batch. SHOW WARNINGS only shows warnings from the last statement in a
+	// multi-statement query, so we interleave SHOW WARNINGS after each DML statement.
+	if apl.migrationContext.PanicOnWarnings {
+		queryStartTime := time.Now()
+		totalDelta, err = apl.executeBatchWithWarningChecking(ctx, queryer, buildResults)
+		metrics.RecordQueryDuration(apl.migrationContext.Metrics, "target", "binlog_apply", time.Since(queryStartTime), err)
+		if err != nil {
+			return 0, err
+		}
+	} else {
+		// Fast path: batch together DML queries into multi-statements to minimize network trips.
+		// We use the raw driver connection to access the rows affected for each statement.
+		queryStartTime := time.Now()
+		execErr := conn.Raw(func(driverConn any) error {
+			ex := driverConn.(driver.ExecerContext)
+			nvc := driverConn.(driver.NamedValueChecker)
+
+			multiArgs := make([]driver.NamedValue, 0, nArgs)
+			multiQueryBuilder := strings.Builder{}
+			for _, buildResult := range buildResults {
+				for _, arg := range buildResult.args {
+					nv := driver.NamedValue{Value: driver.Value(arg)}
+					nvc.CheckNamedValue(&nv)
+					multiArgs = append(multiArgs, nv)
+				}
+
+				multiQueryBuilder.WriteString(buildResult.query)
+				multiQueryBuilder.WriteString(";\n")
+			}
+
+			res, err := ex.ExecContext(ctx, multiQueryBuilder.String(), multiArgs)
+			if err != nil {
+				err = fmt.Errorf("%w; query=%s; args=%+v", err, multiQueryBuilder.String(), multiArgs)
+				return err
+			}
+
+			mysqlRes := res.(drivermysql.Result)
+
+			// each DML is either a single insert (delta +1), update (delta +0) or delete (delta -1).
+			// multiplying by the rows actually affected (either 0 or 1) will give an accurate row delta for this DML event
+			for i, rowsAffected := range mysqlRes.AllRowsAffected() {
+				totalDelta += buildResults[i].rowsDelta * rowsAffected
+			}
+			return nil
+		})
+
+		metrics.RecordQueryDuration(apl.migrationContext.Metrics, "target", "binlog_apply", time.Since(queryStartTime), execErr)
+		if execErr != nil {
+			return 0, execErr
+		}
+	}
+
+	return totalDelta, nil
+}
+
 // ApplyDMLEventQueries applies multiple DML queries onto the _ghost_ table
 func (apl *Applier) ApplyDMLEventQueries(dmlEvents [](*binlog.BinlogDMLEvent)) error {
 	var totalDelta int64
@@ -1886,71 +1965,10 @@ func (apl *Applier) ApplyDMLEventQueries(dmlEvents [](*binlog.BinlogDMLEvent)) e
 			return err
 		}
 
-		buildResults := make([]*dmlBuildResult, 0, len(dmlEvents))
-		nArgs := 0
-		for _, dmlEvent := range dmlEvents {
-			for _, buildResult := range apl.buildDMLEventQuery(dmlEvent) {
-				if buildResult.err != nil {
-					return rollback(buildResult.err)
-				}
-				nArgs += len(buildResult.args)
-				buildResults = append(buildResults, buildResult)
-			}
+		totalDelta, err = apl.executeDMLEventBatch(ctx, conn, tx, dmlEvents)
+		if err != nil {
+			return rollback(err)
 		}
-
-		// When PanicOnWarnings is enabled, we need to check warnings after each statement
-		// in the batch. SHOW WARNINGS only shows warnings from the last statement in a
-		// multi-statement query, so we interleave SHOW WARNINGS after each DML statement.
-		if apl.migrationContext.PanicOnWarnings {
-			queryStartTime := time.Now()
-			totalDelta, err = apl.executeBatchWithWarningChecking(ctx, tx, buildResults)
-			metrics.RecordQueryDuration(apl.migrationContext.Metrics, "target", "binlog_apply", time.Since(queryStartTime), err)
-			if err != nil {
-				return rollback(err)
-			}
-		} else {
-			// Fast path: batch together DML queries into multi-statements to minimize network trips.
-			// We use the raw driver connection to access the rows affected for each statement.
-			queryStartTime := time.Now()
-			execErr := conn.Raw(func(driverConn any) error {
-				ex := driverConn.(driver.ExecerContext)
-				nvc := driverConn.(driver.NamedValueChecker)
-
-				multiArgs := make([]driver.NamedValue, 0, nArgs)
-				multiQueryBuilder := strings.Builder{}
-				for _, buildResult := range buildResults {
-					for _, arg := range buildResult.args {
-						nv := driver.NamedValue{Value: driver.Value(arg)}
-						nvc.CheckNamedValue(&nv)
-						multiArgs = append(multiArgs, nv)
-					}
-
-					multiQueryBuilder.WriteString(buildResult.query)
-					multiQueryBuilder.WriteString(";\n")
-				}
-
-				res, err := ex.ExecContext(ctx, multiQueryBuilder.String(), multiArgs)
-				if err != nil {
-					err = fmt.Errorf("%w; query=%s; args=%+v", err, multiQueryBuilder.String(), multiArgs)
-					return err
-				}
-
-				mysqlRes := res.(drivermysql.Result)
-
-				// each DML is either a single insert (delta +1), update (delta +0) or delete (delta -1).
-				// multiplying by the rows actually affected (either 0 or 1) will give an accurate row delta for this DML event
-				for i, rowsAffected := range mysqlRes.AllRowsAffected() {
-					totalDelta += buildResults[i].rowsDelta * rowsAffected
-				}
-				return nil
-			})
-
-			metrics.RecordQueryDuration(apl.migrationContext.Metrics, "target", "binlog_apply", time.Since(queryStartTime), execErr)
-			if execErr != nil {
-				return rollback(execErr)
-			}
-		}
-
 		if err := tx.Commit(); err != nil {
 			return err
 		}
