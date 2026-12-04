@@ -55,6 +55,7 @@ type applyEventStruct struct {
 	dmlEvent            *binlog.BinlogDMLEvent
 	coords              mysql.BinlogCoordinates
 	transactionComplete bool
+	lockProcessed       *lockProcessedStruct
 }
 
 func newApplyEventStructByFunc(writeFunc *tableWriteFunc) *applyEventStruct {
@@ -102,6 +103,12 @@ type Migrator struct {
 	copyRowsQueue    chan tableWriteFunc
 	applyEventsQueue chan *applyEventStruct
 
+	// The writer grants exclusive ownership only between completed batches.
+	singleSessionRequests chan chan error
+	singleSessionHooks    *singleSessionMigratorHooks
+	// Only the writer accesses this; preserve an unresolved guard across retries.
+	singleSessionGuardNeedsRecovery bool
+
 	finishedMigrating int64
 }
 
@@ -124,9 +131,10 @@ func NewMigrator(context *base.MigrationContext, appVersion string) *Migrator {
 		// and OOM when MaxRetries() is extremely large.
 		allEventsUpToLockProcessed: make(chan *lockProcessedStruct, 1),
 
-		copyRowsQueue:     make(chan tableWriteFunc),
-		applyEventsQueue:  make(chan *applyEventStruct, base.MaxEventsBatchSize),
-		finishedMigrating: 0,
+		copyRowsQueue:         make(chan tableWriteFunc),
+		applyEventsQueue:      make(chan *applyEventStruct, base.MaxEventsBatchSize),
+		singleSessionRequests: make(chan chan error),
+		finishedMigrating:     0,
 	}
 	return migrator
 }
@@ -299,6 +307,11 @@ func (mgtr *Migrator) onChangelogStateEvent(dmlEntry *binlog.BinlogEntry) (err e
 		lps := &lockProcessedStruct{
 			state:  changelogStateString,
 			coords: dmlEntry.Coordinates.Clone(),
+		}
+		if mgtr.migrationContext.CutOverType == base.CutOverSingleSession {
+			// Preserve FIFO ordering with source DML and transaction acknowledgements.
+			// The exclusive writer consumes this barrier directly while holding locks.
+			return base.SendWithContext(mgtr.migrationContext.GetContext(), mgtr.applyEventsQueue, &applyEventStruct{lockProcessed: lps})
 		}
 		var applyEventFunc tableWriteFunc = func() error {
 			// Non-blocking send with overwrite-oldest semantics: if the buffer is
@@ -827,6 +840,9 @@ func (mgtr *Migrator) cutOverOperationWithMetrics(retrier func(func() error, ...
 }
 
 func (mgtr *Migrator) handleCutOverResult(cutOverError error) (err error) {
+	if mgtr.migrationContext.CutOverType == base.CutOverSingleSession {
+		return mgtr.handleSingleSessionCutOverResult(cutOverError)
+	}
 	if mgtr.migrationContext.TestOnReplica {
 		// We're merely testing, we don't want to keep this state. Rollback the renames as possible
 		mgtr.applier.RenameTablesRollback()
@@ -957,10 +973,15 @@ func (mgtr *Migrator) cutOver() (err error) {
 		err = mgtr.atomicCutOver()
 	case base.CutOverTwoStep:
 		err = mgtr.cutOverTwoStep()
+	case base.CutOverSingleSession:
+		err = mgtr.singleSessionCutOver()
 	default:
 		return mgtr.migrationContext.Log.Fatalf("Unknown cut-over type: %d; should never get here!", mgtr.migrationContext.CutOverType)
 	}
-	mgtr.handleCutOverResult(err)
+	cleanupErr := mgtr.handleCutOverResult(err)
+	if mgtr.migrationContext.CutOverType == base.CutOverSingleSession {
+		return errors.Join(err, cleanupErr)
+	}
 	return err
 }
 
@@ -1619,7 +1640,13 @@ func (mgtr *Migrator) initiateApplier() error {
 	if err := mgtr.applier.InitDBConnections(); err != nil {
 		return err
 	}
+	if err := mgtr.validateSingleSessionCutOver(); err != nil {
+		return err
+	}
 	if err := mgtr.applier.AcquireMigrationLock(mgtr.migrationContext.GetContext()); err != nil {
+		return err
+	}
+	if err := mgtr.checkSingleSessionRecoveryGuard(); err != nil {
 		return err
 	}
 	if mgtr.migrationContext.Revert {
@@ -1655,6 +1682,16 @@ func (mgtr *Migrator) initiateApplier() error {
 		if _, err := mgtr.applier.WriteChangelogState(string(GhostTableMigrated)); err != nil {
 			return err
 		}
+	}
+
+	if err := mgtr.validateSingleSessionCutOverTables(mgtr.migrationContext.GetContext()); err != nil {
+		return err
+	}
+
+	// The single-session protocol does not inspect metadata locks.
+	if mgtr.migrationContext.CutOverType == base.CutOverSingleSession {
+		go mgtr.applier.InitiateHeartbeat()
+		return nil
 	}
 
 	// ensure performance_schema.metadata_locks is available.
@@ -1775,6 +1812,13 @@ func (mgtr *Migrator) iterateChunks() error {
 }
 
 func (mgtr *Migrator) onApplyEventStruct(eventStruct *applyEventStruct) error {
+	return mgtr.onApplyEventStructWithApplier(eventStruct, func(events []*binlog.BinlogDMLEvent) error {
+		return mgtr.retryOperation(func() error { return mgtr.applier.ApplyDMLEventQueries(events) })
+	})
+}
+
+// applyDML must return success only once every event in the batch has committed.
+func (mgtr *Migrator) onApplyEventStructWithApplier(eventStruct *applyEventStruct, applyDML func([]*binlog.BinlogDMLEvent) error) error {
 	// Cancellation may happen after the worker's loop check, while throttled.
 	// A standalone marker must not bypass the abort checks used by SQL tasks.
 	if err := mgtr.checkAbort(); err != nil {
@@ -1794,6 +1838,8 @@ func (mgtr *Migrator) onApplyEventStruct(eventStruct *applyEventStruct) error {
 		return nil
 	}
 	if eventStruct.dmlEvent == nil {
+		// Standalone lockProcessed records outside the exclusive drain belong
+		// to an earlier timed-out attempt and need no action.
 		return handleNonDMLEventStruct(eventStruct)
 	}
 	if eventStruct.dmlEvent != nil {
@@ -1813,6 +1859,12 @@ func (mgtr *Migrator) onApplyEventStruct(eventStruct *applyEventStruct) error {
 				completedTransaction = additionalStruct
 				continue
 			}
+			if additionalStruct.lockProcessed != nil {
+				// The single-session drain must observe the barrier itself, rather
+				// than losing it in this batch's trailing non-DML handling.
+				nonDmlStructToApply = additionalStruct
+				break
+			}
 			if additionalStruct.dmlEvent == nil {
 				// Not a DML. We don't group this, and we don't batch any further
 				nonDmlStructToApply = additionalStruct
@@ -1820,11 +1872,7 @@ func (mgtr *Migrator) onApplyEventStruct(eventStruct *applyEventStruct) error {
 			}
 			dmlEvents = append(dmlEvents, additionalStruct.dmlEvent)
 		}
-		// Create a task to apply the DML event; this will be execute by executeWriteFuncs()
-		var applyEventFunc tableWriteFunc = func() error {
-			return mgtr.applier.ApplyDMLEventQueries(dmlEvents)
-		}
-		if err := mgtr.retryOperation(applyEventFunc); err != nil {
+		if err := applyDML(dmlEvents); err != nil {
 			return mgtr.migrationContext.Log.Errore(err)
 		}
 		// update applier coordinates
@@ -1836,6 +1884,9 @@ func (mgtr *Migrator) onApplyEventStruct(eventStruct *applyEventStruct) error {
 		mgtr.applier.CurrentCoordinatesMutex.Unlock()
 
 		if nonDmlStructToApply != nil {
+			if nonDmlStructToApply.lockProcessed != nil {
+				mgtr.lastLockProcessed = nonDmlStructToApply.lockProcessed
+			}
 			// We pulled DML events from the queue, and then we hit a non-DML event. Wait!
 			// We need to handle it!
 			if err := handleNonDMLEventStruct(nonDmlStructToApply); err != nil {
@@ -1985,8 +2036,21 @@ func (mgtr *Migrator) executeWriteFuncs() error {
 		if err := mgtr.checkAbort(); err != nil {
 			return err
 		}
-		if atomic.LoadInt64(&mgtr.finishedMigrating) > 0 {
+		if atomic.LoadInt64(&mgtr.finishedMigrating) > 0 ||
+			(mgtr.migrationContext.CutOverType == base.CutOverSingleSession && mgtr.canStopStreaming()) {
 			return nil
+		}
+
+		// A request is handled by this goroutine, never a parallel queue consumer.
+		select {
+		case result := <-mgtr.singleSessionRequests:
+			err := mgtr.runSingleSessionCutOver()
+			result <- err
+			if mgtr.canStopStreaming() || mgtr.checkAbort() != nil {
+				return err
+			}
+			continue
+		default:
 		}
 
 		mgtr.throttler.throttle(nil)
@@ -2036,6 +2100,11 @@ func (mgtr *Migrator) executeWriteFuncs() error {
 }
 
 func (mgtr *Migrator) executeDMLWriteFuncs() error {
+	if mgtr.migrationContext.CutOverType == base.CutOverSingleSession {
+		// Revert has no row-copy producer. Use the same exclusive writer so it
+		// accepts cut-over requests and stops immediately after the rename.
+		return mgtr.executeWriteFuncs()
+	}
 	if mgtr.migrationContext.Noop {
 		mgtr.migrationContext.Log.Debugf("Noop operation; not really executing DML write funcs")
 		return nil
