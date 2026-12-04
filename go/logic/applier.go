@@ -1537,7 +1537,7 @@ func (apl *Applier) RevertAtomicCutOverWaitTimeout() {
 
 // AtomicCutOverMagicLock
 func (apl *Applier) AtomicCutOverMagicLock(sessionIdChan chan int64, tableLocked chan<- error, okToUnlockTable <-chan bool, tableUnlocked chan<- error, renameLockSessionId *int64) error {
-	tx, err := apl.db.Begin()
+	tx, cleanup, err := apl.beginCutOverTransaction()
 	if err != nil {
 		tableLocked <- err
 		return err
@@ -1546,7 +1546,7 @@ func (apl *Applier) AtomicCutOverMagicLock(sessionIdChan chan int64, tableLocked
 		sessionIdChan <- -1
 		tableLocked <- fmt.Errorf("unexpected error in AtomicCutOverMagicLock(), injected to release blocking channel reads")
 		tableUnlocked <- fmt.Errorf("unexpected error in AtomicCutOverMagicLock(), injected to release blocking channel reads")
-		tx.Rollback()
+		cleanup()
 		apl.DropAtomicCutOverSentryTableIfExists()
 	}()
 
@@ -1660,12 +1660,14 @@ func (apl *Applier) AtomicCutOverMagicLock(sessionIdChan chan int64, tableLocked
 
 // AtomicCutoverRename
 func (apl *Applier) AtomicCutoverRename(sessionIdChan chan int64, tablesRenamed chan<- error) error {
-	tx, err := apl.db.Begin()
+	tx, cleanup, err := apl.beginCutOverTransaction()
 	if err != nil {
+		sessionIdChan <- -1
+		tablesRenamed <- err
 		return err
 	}
 	defer func() {
-		tx.Rollback()
+		cleanup()
 		sessionIdChan <- -1
 		tablesRenamed <- fmt.Errorf("unexpected error in AtomicCutoverRename(), injected to release blocking channel reads")
 	}()
