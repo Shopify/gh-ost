@@ -1055,7 +1055,8 @@ func (mgtr *Migrator) cutOverTwoStep() (err error) {
 // metadata lock, as expected behind the cut-over lock. It also returns nil once the RENAME
 // has returned, as it then failed: there is no point in waiting for it, and the lock session
 // makes sure it cannot still run on the server before releasing the lock. It gives up at
-// deadline. It checks on checks.
+// deadline, or as soon as checking fails in a way that repeating cannot fix (see
+// isRetryableCheckError). It checks on checks.
 //
 // The table is locked meanwhile, so it checks again soon after a miss. Looking the session up
 // in performance_schema.threads is cheap, so the pause starts at a few milliseconds. Scanning
@@ -1077,6 +1078,10 @@ func (mgtr *Migrator) waitForRenameToBlock(checks rowQuerier, rename *atomicCutO
 		checkDuration := time.Since(checkStartTime)
 		if err := mgtr.checkAbort(); err != nil {
 			return err
+		}
+		if !isRetryableCheckError(lastErr) {
+			// Abort right away rather than wait out the deadline with the table locked.
+			return fmt.Errorf("checking for rename session %d failed: %w", sessionId, lastErr)
 		}
 		untilDeadline := time.Until(deadline)
 		if untilDeadline <= 0 {
