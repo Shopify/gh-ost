@@ -1041,6 +1041,65 @@ func (suite *ApplierTestSuite) TestWaitForRenameToBlockChecksOften() {
 	suite.Require().NoError(<-blockedDone)
 }
 
+// Without performance_schema.threads, every check scans information_schema.processlist, which
+// holds a lock that logins also need. Checks must then come at the pace of the scans, not
+// every few milliseconds, even when the RENAME takes a while to get going.
+func (suite *ApplierTestSuite) TestWaitForRenameToBlockPacesProcessListScans() {
+	ctx := context.Background()
+	h := suite.lockForCutOver(5, nil)
+	h.applier.processListFromThreads.Store(false)
+	migrator := NewMigrator(h.applier.migrationContext, "0.0.0")
+	migrator.applier = h.applier
+
+	// The scans, as counted by the server.
+	scans := func() int64 {
+		var count gosql.NullInt64
+		suite.Require().NoError(suite.db.QueryRowContext(ctx, `SELECT SUM(count_star) FROM performance_schema.events_statements_summary_by_digest
+			WHERE digest_text LIKE '%information_schema%processlist%' AND digest_text NOT LIKE '%events_statements_summary_by_digest%'`).Scan(&count))
+		return count.Int64
+	}
+
+	// A session that starts waiting on the locked table a second after the wait begins stands
+	// in for a RENAME whose session id was published long before the RENAME itself was sent.
+	blocked, err := suite.db.Conn(ctx)
+	suite.Require().NoError(err)
+	defer blocked.Close()
+	var blockedSessionId int64
+	suite.Require().NoError(blocked.QueryRowContext(ctx, "SELECT CONNECTION_ID()").Scan(&blockedSessionId))
+	blockedDone := make(chan error, 1)
+	go func() {
+		time.Sleep(time.Second)
+		_, err := blocked.ExecContext(ctx, "SELECT /* rename */ * FROM "+getTestTableName())
+		blockedDone <- err
+	}()
+
+	scansBefore := scans()
+	start := time.Now()
+	waitErr := migrator.waitForRenameToBlock(newAtomicCutOverRename(), blockedSessionId, time.Now().Add(5*time.Second))
+	elapsed := time.Since(start)
+	scansDuringWait := scans() - scansBefore
+
+	h.okToUnlockTable <- &AtomicCutOverRenameHandoff{Abort: true}
+	suite.Require().NoError(h.waitUnlocked())
+	suite.Require().NoError(<-blockedDone)
+
+	suite.Require().NoError(waitErr)
+	suite.Require().GreaterOrEqual(elapsed, time.Second)
+	suite.Require().Less(elapsed, time.Second+processListScanMaxPollInterval+500*time.Millisecond)
+	// Checks every 10–50 ms would make about 20 scans in that second; at least 100 ms apart,
+	// it takes at most about 10.
+	suite.Require().GreaterOrEqual(scansDuringWait, int64(2))
+	suite.Require().LessOrEqual(scansDuringWait, int64(13), "scans: %d in %s", scansDuringWait, elapsed)
+}
+
+// A scan pauses ten times its duration, within bounds.
+func (suite *ApplierTestSuite) TestProcessListScanPause() {
+	suite.Require().Equal(processListScanMinPollInterval, processListScanPause(0))
+	suite.Require().Equal(processListScanMinPollInterval, processListScanPause(time.Millisecond))
+	suite.Require().Equal(300*time.Millisecond, processListScanPause(30*time.Millisecond))
+	suite.Require().Equal(processListScanMaxPollInterval, processListScanPause(200*time.Millisecond))
+}
+
 // performance_schema.threads is used whenever this account can read it, whatever the state of
 // the metadata lock instrument; information_schema.processlist only when it cannot.
 func (suite *ApplierTestSuite) TestDetectProcessListSource() {

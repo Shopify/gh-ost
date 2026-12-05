@@ -1054,9 +1054,13 @@ func (mgtr *Migrator) cutOverTwoStep() (err error) {
 // waitForRenameToBlock waits until the RENAME shows up in the process list waiting for a
 // metadata lock, as expected behind the cut-over lock. It also returns nil once the RENAME
 // has returned, as it then failed: there is no point in waiting for it, and the lock session
-// makes sure it cannot still run on the server before releasing the lock. The table is
-// locked meanwhile, so it checks every few milliseconds rather than retrying every second,
-// and it gives up at deadline.
+// makes sure it cannot still run on the server before releasing the lock. It gives up at
+// deadline.
+//
+// The table is locked meanwhile, so it checks again soon after a miss. Looking the session up
+// in performance_schema.threads is cheap, so the pause starts at a few milliseconds. Scanning
+// information_schema.processlist is not, and holds a lock that logins also need, so the pause
+// then depends on how long the scan took (see processListScanPause).
 func (mgtr *Migrator) waitForRenameToBlock(rename *atomicCutOverRename, sessionId int64, deadline time.Time) error {
 	ctx := mgtr.migrationContext.GetContext()
 	pollInterval := renameMetadataLockMinPollInterval
@@ -1066,9 +1070,11 @@ func (mgtr *Migrator) waitForRenameToBlock(rename *atomicCutOverRename, sessionI
 			return nil
 		}
 		timeout := mgtr.applier.expectProcessTimeout(time.Until(deadline))
+		checkStartTime := time.Now()
 		if lastErr = mgtr.applier.ExpectProcess(ctx, sessionId, "metadata lock", "rename", timeout); lastErr == nil {
 			return nil
 		}
+		checkDuration := time.Since(checkStartTime)
 		if err := mgtr.checkAbort(); err != nil {
 			return err
 		}
@@ -1076,14 +1082,19 @@ func (mgtr *Migrator) waitForRenameToBlock(rename *atomicCutOverRename, sessionI
 		if untilDeadline <= 0 {
 			return fmt.Errorf("rename session %d was not found blocked by its deadline: %w", sessionId, lastErr)
 		}
-		pause := time.NewTimer(min(pollInterval, untilDeadline))
+		wait := pollInterval
+		if mgtr.applier.processListFromThreads.Load() {
+			pollInterval = min(2*pollInterval, renameMetadataLockMaxPollInterval)
+		} else {
+			wait = processListScanPause(checkDuration)
+		}
+		pause := time.NewTimer(min(wait, untilDeadline))
 		select {
 		case <-rename.Returned():
 		case <-ctx.Done():
 		case <-pause.C:
 		}
 		pause.Stop()
-		pollInterval = min(2*pollInterval, renameMetadataLockMaxPollInterval)
 	}
 }
 

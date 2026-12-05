@@ -50,6 +50,10 @@ var (
 	// milliseconds of the magic table being dropped, and doubles up to the maximum.
 	renameMetadataLockMinPollInterval = 10 * time.Millisecond
 	renameMetadataLockMaxPollInterval = 50 * time.Millisecond
+	// processListScanMinPollInterval and processListScanMaxPollInterval bound the pause between
+	// two checks that scan information_schema.processlist; see processListScanPause.
+	processListScanMinPollInterval = 100 * time.Millisecond
+	processListScanMaxPollInterval = time.Second
 	// renameMetadataLockQueryTimeout caps a single performance_schema check, so that one
 	// slow query on an overloaded server cannot keep the original table locked for long.
 	renameMetadataLockQueryTimeout = 500 * time.Millisecond
@@ -936,6 +940,15 @@ func (apl *Applier) expectProcessTimeout(untilDeadline time.Duration) time.Durat
 		return renameMetadataLockQueryTimeout
 	}
 	return max(renameMetadataLockQueryTimeout, untilDeadline)
+}
+
+// processListScanPause returns how long to pause after an information_schema.processlist scan
+// that took scanDuration, before scanning again. A scan holds the server's thread-list lock,
+// which logins also need, for a time that grows with the number of connections. Pausing ten
+// times as long keeps the scans holding it about a tenth of the time at most, while the
+// pause stays within processListScanMinPollInterval and processListScanMaxPollInterval.
+func processListScanPause(scanDuration time.Duration) time.Duration {
+	return min(max(10*scanDuration, processListScanMinPollInterval), processListScanMaxPollInterval)
 }
 
 // dropTriggers drop the triggers on the applied host
