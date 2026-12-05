@@ -14,6 +14,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1292,6 +1293,100 @@ func (suite *MigratorTestSuite) TestCutOverLossDataCaseLockGhostBeforeRename() {
 
 	suite.Require().Equal(testMysqlTableName, tableName)
 	suite.Require().Equal("CREATE TABLE `testing` (\n  `id` int NOT NULL,\n  `name` varchar(64) DEFAULT NULL,\n  `foobar` varchar(255) DEFAULT NULL,\n  PRIMARY KEY (`id`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci", createTableSQL)
+}
+
+// handoffOutcomeSpy records rename handoff outcomes; the migrator emits metrics from several
+// goroutines.
+type handoffOutcomeSpy struct {
+	mu       sync.Mutex
+	outcomes []string
+}
+
+func (s *handoffOutcomeSpy) Gauge(_ string, _ float64, _ ...string)     {}
+func (s *handoffOutcomeSpy) Histogram(_ string, _ float64, _ ...string) {}
+
+func (s *handoffOutcomeSpy) Count(name string, _ int64, tags ...string) {
+	if name != "cut_over.rename_handoffs_total" || len(tags) != 1 {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.outcomes = append(s.outcomes, strings.TrimPrefix(tags[0], "outcome:"))
+}
+
+func (s *handoffOutcomeSpy) Outcomes() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]string(nil), s.outcomes...)
+}
+
+// A cut-over attempt whose RENAME cannot reach the original table, here because a session
+// reads the ghost table, must kill the RENAME and fail; a later attempt then completes the
+// migration. This drives the handoff through Migrator.atomicCutOver.
+func (suite *MigratorTestSuite) TestCutOverRetriesAfterRenameIsKilled() {
+	ctx := context.Background()
+
+	_, err := suite.db.ExecContext(ctx, fmt.Sprintf("CREATE TABLE %s (id INT PRIMARY KEY, name VARCHAR(64))", getTestTableName()))
+	suite.Require().NoError(err)
+	_, err = suite.db.ExecContext(ctx, fmt.Sprintf("INSERT INTO %s VALUES (1, 'a')", getTestTableName()))
+	suite.Require().NoError(err)
+
+	connectionConfig, err := getTestConnectionConfig(ctx, suite.mysqlContainer)
+	suite.Require().NoError(err)
+	postponeFlagFile := filepath.Join(suite.T().TempDir(), "postpone.flag")
+	spy := &handoffOutcomeSpy{}
+
+	migrationContext := newTestMigrationContext()
+	migrationContext.ApplierConnectionConfig = connectionConfig
+	migrationContext.InspectorConnectionConfig = connectionConfig
+	migrationContext.SetConnectionConfig("innodb")
+	migrationContext.AllowSetupMetadataLockInstruments = true
+	migrationContext.AlterStatementOptions = "ADD COLUMN foobar varchar(255)"
+	migrationContext.CutOverLockTimeoutSeconds = 1
+	migrationContext.PostponeCutOverFlagFile = postponeFlagFile
+	migrationContext.Metrics = spy
+
+	done := make(chan error, 1)
+	go func() {
+		done <- NewMigrator(migrationContext, "0.0.0").Migrate()
+	}()
+
+	// Wait until the migration is ready to cut over, then read the ghost table.
+	suite.Require().Eventually(func() bool {
+		var tableName string
+		return base.FileExists(postponeFlagFile) &&
+			suite.db.QueryRowContext(ctx, "SHOW TABLES IN test LIKE '_testing_gho'").Scan(&tableName) == nil
+	}, 30*time.Second, 50*time.Millisecond, "migration never got ready to cut over")
+	reader, err := suite.db.Conn(ctx)
+	suite.Require().NoError(err)
+	defer reader.Close()
+	readerTx, err := reader.BeginTx(ctx, nil)
+	suite.Require().NoError(err)
+	defer func() { _ = readerTx.Rollback() }()
+	_, err = readerTx.ExecContext(ctx, "SELECT * FROM "+getTestGhostTableName())
+	suite.Require().NoError(err)
+
+	suite.Require().NoError(os.Remove(postponeFlagFile))
+	suite.Require().Eventually(func() bool {
+		return slices.Contains(spy.Outcomes(), metrics.RenameHandoffRenameKilled)
+	}, 30*time.Second, 50*time.Millisecond, "the RENAME was never killed")
+	suite.Require().NoError(readerTx.Rollback())
+
+	select {
+	case err := <-done:
+		suite.Require().NoError(err)
+	case <-time.After(60 * time.Second):
+		suite.FailNow("migration did not finish")
+	}
+	outcomes := spy.Outcomes()
+	suite.Require().Equal(metrics.RenameHandoffConfirmed, outcomes[len(outcomes)-1], "outcomes: %v", outcomes)
+
+	var tableName, createTableSQL string
+	suite.Require().NoError(suite.db.QueryRow("SHOW CREATE TABLE "+getTestTableName()).Scan(&tableName, &createTableSQL))
+	suite.Require().Contains(createTableSQL, "foobar")
+	var count int
+	suite.Require().NoError(suite.db.QueryRow("SELECT COUNT(*) FROM " + getTestTableName()).Scan(&count))
+	suite.Require().Equal(1, count)
 }
 
 func (suite *MigratorTestSuite) TestRevertEmpty() {
