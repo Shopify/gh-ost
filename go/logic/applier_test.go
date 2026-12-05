@@ -8,8 +8,12 @@ package logic
 import (
 	"context"
 	gosql "database/sql"
+	"database/sql/driver"
 	"errors"
+	"io"
+	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -339,6 +343,9 @@ type ApplierTestSuite struct {
 
 	mysqlContainer testcontainers.Container
 	db             *gosql.DB
+
+	// cutOver is the current test's atomic cut-over, if any; see lockForCutOver.
+	cutOver *atomicCutOverTestHarness
 }
 
 func (suite *ApplierTestSuite) SetupSuite() {
@@ -376,6 +383,18 @@ func (suite *ApplierTestSuite) SetupTest() {
 
 func (suite *ApplierTestSuite) TearDownTest() {
 	ctx := context.Background()
+
+	// A test that failed before handing over the lock would otherwise leave the tables locked,
+	// and the drops below waiting for them forever.
+	if h := suite.cutOver; h != nil {
+		suite.cutOver = nil
+		h.okToUnlockTable <- &AtomicCutOverRenameHandoff{Abort: true}
+		select {
+		case <-h.lockSessionExited:
+		case <-time.After(30 * time.Second):
+			suite.Fail("the cut-over lock session did not exit")
+		}
+	}
 
 	_, err := suite.db.ExecContext(ctx, "DROP TABLE IF EXISTS "+getTestTableName())
 	suite.Require().NoError(err)
@@ -748,8 +767,12 @@ type atomicCutOverTestHarness struct {
 	okToUnlockTable chan *AtomicCutOverRenameHandoff
 	tableUnlocked   chan error
 	tablesRenamed   chan error
+	lockSessionId   int64
 	renameSessionId int64
 	metrics         *cutOverMetricsSpy
+	conns           *AtomicCutOverConns
+	// lockSessionExited is closed when AtomicCutOverMagicLock returns.
+	lockSessionExited chan struct{}
 }
 
 // lockForCutOver creates the original and ghost tables and locks the original table, like
@@ -784,23 +807,31 @@ func (suite *ApplierTestSuite) lockForCutOver(lockTimeoutSeconds int64, configur
 	suite.Require().NoError(applier.StateMetadataLockInstrument())
 	suite.Require().True(migrationContext.IsOpenMetadataLockInstruments)
 	applier.DetectProcessListSource()
+	conns, err := applier.ReserveAtomicCutOverConns(ctx)
+	suite.Require().NoError(err)
+	suite.T().Cleanup(conns.Release)
 
 	h := &atomicCutOverTestHarness{
-		suite:           suite,
-		applier:         applier,
-		rename:          newAtomicCutOverRename(),
-		okToUnlockTable: make(chan *AtomicCutOverRenameHandoff, 4),
-		tableUnlocked:   make(chan error, 2),
-		tablesRenamed:   make(chan error, 2),
-		metrics:         metricsSpy,
+		suite:             suite,
+		applier:           applier,
+		rename:            newAtomicCutOverRename(),
+		okToUnlockTable:   make(chan *AtomicCutOverRenameHandoff, 4),
+		tableUnlocked:     make(chan error, 2),
+		tablesRenamed:     make(chan error, 2),
+		metrics:           metricsSpy,
+		conns:             conns,
+		lockSessionExited: make(chan struct{}),
 	}
+	suite.cutOver = h
 
 	lockSessionIdChan := make(chan int64, 2)
 	tableLocked := make(chan error, 2)
 	go func() {
-		_ = applier.AtomicCutOverMagicLock(lockSessionIdChan, tableLocked, h.okToUnlockTable, h.tableUnlocked, h.rename)
+		defer close(h.lockSessionExited)
+		_ = applier.AtomicCutOverMagicLock(lockSessionIdChan, tableLocked, h.okToUnlockTable, h.tableUnlocked, h.rename, h.conns)
 	}()
 	suite.Require().NoError(<-tableLocked)
+	h.lockSessionId = <-lockSessionIdChan
 	return h
 }
 
@@ -808,11 +839,11 @@ func (suite *ApplierTestSuite) lockForCutOver(lockTimeoutSeconds int64, configur
 func (h *atomicCutOverTestHarness) startRename() {
 	renameSessionIdChan := make(chan int64, 2)
 	go func() {
-		_ = h.applier.AtomicCutoverRename(renameSessionIdChan, h.tablesRenamed, h.rename)
+		_ = h.applier.AtomicCutoverRename(renameSessionIdChan, h.tablesRenamed, h.rename, h.conns.Rename)
 	}()
 	h.renameSessionId = <-renameSessionIdChan
 	h.suite.Require().Eventually(func() bool {
-		return h.applier.ExpectProcess(context.Background(), h.renameSessionId, "metadata lock", "rename", time.Second) == nil
+		return h.applier.ExpectProcess(context.Background(), h.applier.db, h.renameSessionId, "metadata lock", "rename", time.Second) == nil
 	}, 5*time.Second, 10*time.Millisecond, "RENAME never blocked")
 }
 
@@ -1020,7 +1051,7 @@ func (suite *ApplierTestSuite) TestWaitForRenameToBlockChecksOften() {
 	}()
 
 	start := time.Now()
-	suite.Require().NoError(migrator.waitForRenameToBlock(newAtomicCutOverRename(), blockedSessionId, time.Now().Add(5*time.Second)))
+	suite.Require().NoError(migrator.waitForRenameToBlock(h.conns.Checks, newAtomicCutOverRename(), blockedSessionId, time.Now().Add(5*time.Second)))
 	suite.Require().GreaterOrEqual(time.Since(start), 200*time.Millisecond)
 	suite.Require().Less(time.Since(start), 500*time.Millisecond)
 
@@ -1031,7 +1062,7 @@ func (suite *ApplierTestSuite) TestWaitForRenameToBlockChecksOften() {
 	var idleSessionId int64
 	suite.Require().NoError(idle.QueryRowContext(ctx, "SELECT CONNECTION_ID()").Scan(&idleSessionId))
 	start = time.Now()
-	suite.Require().Error(migrator.waitForRenameToBlock(newAtomicCutOverRename(), idleSessionId, time.Now().Add(200*time.Millisecond)))
+	suite.Require().Error(migrator.waitForRenameToBlock(h.conns.Checks, newAtomicCutOverRename(), idleSessionId, time.Now().Add(200*time.Millisecond)))
 	suite.Require().GreaterOrEqual(time.Since(start), 200*time.Millisecond)
 	suite.Require().Less(time.Since(start), time.Second)
 
@@ -1075,7 +1106,7 @@ func (suite *ApplierTestSuite) TestWaitForRenameToBlockPacesProcessListScans() {
 
 	scansBefore := scans()
 	start := time.Now()
-	waitErr := migrator.waitForRenameToBlock(newAtomicCutOverRename(), blockedSessionId, time.Now().Add(5*time.Second))
+	waitErr := migrator.waitForRenameToBlock(h.conns.Checks, newAtomicCutOverRename(), blockedSessionId, time.Now().Add(5*time.Second))
 	elapsed := time.Since(start)
 	scansDuringWait := scans() - scansBefore
 
@@ -1196,9 +1227,9 @@ func (suite *ApplierTestSuite) TestExpectProcess() {
 
 	for _, performanceSchema := range []bool{true, false} {
 		h.applier.processListFromThreads.Store(performanceSchema)
-		suite.Require().NoError(h.applier.ExpectProcess(ctx, h.renameSessionId, "metadata lock", "rename", time.Second), "performance_schema: %v", performanceSchema)
-		suite.Require().Error(h.applier.ExpectProcess(ctx, h.renameSessionId, "metadata lock", "no such statement", time.Second), "performance_schema: %v", performanceSchema)
-		suite.Require().Error(h.applier.ExpectProcess(ctx, h.renameSessionId+1000, "metadata lock", "rename", time.Second), "performance_schema: %v", performanceSchema)
+		suite.Require().NoError(h.applier.ExpectProcess(ctx, h.applier.db, h.renameSessionId, "metadata lock", "rename", time.Second), "performance_schema: %v", performanceSchema)
+		suite.Require().Error(h.applier.ExpectProcess(ctx, h.applier.db, h.renameSessionId, "metadata lock", "no such statement", time.Second), "performance_schema: %v", performanceSchema)
+		suite.Require().Error(h.applier.ExpectProcess(ctx, h.applier.db, h.renameSessionId+1000, "metadata lock", "rename", time.Second), "performance_schema: %v", performanceSchema)
 	}
 	h.applier.processListFromThreads.Store(true)
 
@@ -1282,56 +1313,206 @@ func (suite *ApplierTestSuite) TestAtomicCutOverKillsRenameNotWaitingOnOriginalT
 	suite.requireTablesNotSwapped()
 }
 
-// The kill must not depend on the applier's small connection pool, which an overloaded
-// server can keep busy: it is issued on the session holding the lock.
-func (suite *ApplierTestSuite) TestAtomicCutOverKillsRenameWhenConnectionPoolIsExhausted() {
+// While the table is locked, the cut-over must not depend on the applier's small shared
+// pool, which heartbeats and event application also use, nor open any connection: logins
+// can be slow on an overloaded server. It runs on the connections reserved beforehand.
+func (suite *ApplierTestSuite) TestAtomicCutOverNeedsNoOtherConnectionsWhileLocked() {
 	ctx := context.Background()
 	h := suite.startAtomicCutOver(10)
 
-	// The lock and RENAME sessions hold two pooled connections; take the last one.
-	conn, err := h.applier.db.Conn(ctx)
+	// A connection of its own, so that reading the counter does not open one either.
+	statusConn, err := suite.db.Conn(ctx)
 	suite.Require().NoError(err)
-	defer conn.Close()
+	defer statusConn.Close()
+	connections := func() int64 {
+		var name string
+		var value int64
+		suite.Require().NoError(statusConn.QueryRowContext(ctx, "SHOW GLOBAL STATUS LIKE 'Connections'").Scan(&name, &value))
+		return value
+	}
 
-	h.okToUnlockTable <- &AtomicCutOverRenameHandoff{Deadline: time.Now().Add(300 * time.Millisecond)}
-	// Checks cannot get a connection and time out, so the RENAME is never confirmed.
+	// Take every connection of the shared pool.
+	var shared []*gosql.Conn
+	defer func() {
+		for _, conn := range shared {
+			conn.Close()
+		}
+	}()
+	for range 3 {
+		conn, err := h.applier.db.Conn(ctx)
+		suite.Require().NoError(err)
+		shared = append(shared, conn)
+	}
+	connectionsBefore := connections()
+
+	migrator := NewMigrator(h.applier.migrationContext, "0.0.0")
+	migrator.applier = h.applier
+	suite.Require().NoError(migrator.waitForRenameToBlock(h.conns.Checks, h.rename, h.renameSessionId, time.Now().Add(5*time.Second)))
+	suite.Require().NoError(h.applier.ExpectUsedLock(ctx, h.conns.Checks, h.lockSessionId, time.Second))
+	h.okToUnlockTable <- &AtomicCutOverRenameHandoff{Deadline: time.Now().Add(5 * time.Second)}
 	suite.Require().NoError(h.waitUnlocked())
+	suite.requireHandoffOutcome(h, metrics.RenameHandoffConfirmed)
+	suite.Require().NoError(h.waitRenamed(5 * time.Second))
+
+	suite.Require().Equal(connectionsBefore, connections(), "connections were opened while the table was locked")
+	suite.requireTablesSwapped()
+}
+
+// A check is only repeated when it can still succeed on the same connection.
+func (suite *ApplierTestSuite) TestIsRetryableCheckError() {
+	for _, err := range []error{
+		notFoundError{"process 1"},
+		fmt.Errorf("wrapped: %w", notFoundError{"process 1"}),
+		&drivermysql.MySQLError{Number: 3024, Message: "Query execution was interrupted, maximum statement execution time exceeded"},
+	} {
+		suite.Require().True(isRetryableCheckError(err), "%v", err)
+	}
+	for _, err := range []error{
+		context.DeadlineExceeded,
+		context.Canceled,
+		driver.ErrBadConn,
+		gosql.ErrConnDone,
+		drivermysql.ErrInvalidConn,
+		io.EOF,
+	} {
+		suite.Require().False(isRetryableCheckError(err), "%v", err)
+	}
+}
+
+// When a check reaches its client-side deadline, the driver closes the reserved check
+// connection, and no later check on it can succeed. Both the wait for the RENAME and the
+// handoff must then abort right away, killing the RENAME, rather than wait out the deadline
+// with the table locked.
+func (suite *ApplierTestSuite) TestAtomicCutOverAbortsPromptlyWhenChecksConnectionIsLost() {
+	ctx := context.Background()
+	h := suite.startAtomicCutOver(10)
+
+	// A check that hits its client-side deadline mid-query.
+	shortCtx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+	defer cancel()
+	var sleep int
+	suite.Require().ErrorIs(h.conns.Checks.QueryRowContext(shortCtx, "SELECT SLEEP(1)").Scan(&sleep), context.DeadlineExceeded)
+
+	migrator := NewMigrator(h.applier.migrationContext, "0.0.0")
+	migrator.applier = h.applier
+	start := time.Now()
+	suite.Require().Error(migrator.waitForRenameToBlock(h.conns.Checks, h.rename, h.renameSessionId, time.Now().Add(3*time.Second)))
+	suite.Require().Less(time.Since(start), time.Second)
+
+	start = time.Now()
+	h.okToUnlockTable <- &AtomicCutOverRenameHandoff{Deadline: time.Now().Add(3 * time.Second)}
+	suite.Require().NoError(h.waitUnlocked())
+	suite.Require().Less(time.Since(start), time.Second)
 	suite.requireHandoffOutcome(h, metrics.RenameHandoffRenameKilled)
-	suite.Require().Error(h.waitRenamed(time.Second))
+	suite.requireSessionGone(h.renameSessionId)
 	suite.requireTablesNotSwapped()
 }
 
-// Once the RENAME has returned, its connection would normally go back to the pool, and with
-// it the session id the lock session may still KILL. It must stay out of the pool until the
-// lock session is done, so that a late KILL cannot hit unrelated applier work.
-func (suite *ApplierTestSuite) TestAtomicCutOverKeepsRenameSessionOutOfPoolUntilLockSessionIsDone() {
-	ctx := context.Background()
+// Once the RENAME has returned, its connection, and with it the session id the lock session
+// may still KILL, must not be handed to other work until the lock session is done.
+func (suite *ApplierTestSuite) TestAtomicCutOverKeepsRenameSessionUntilLockSessionIsDone() {
 	h := suite.startAtomicCutOver(1)
 
 	var mysqlErr *drivermysql.MySQLError
 	suite.Require().ErrorAs(h.waitRenamed(5*time.Second), &mysqlErr)
 	h.waitRenameReturned()
 
-	// The lock session holds one pooled connection; take the last free one.
-	conn, err := h.applier.db.Conn(ctx)
-	suite.Require().NoError(err)
-	defer conn.Close()
-	// The RENAME's connection must not be available yet.
-	shortCtx, cancel := context.WithTimeout(ctx, 300*time.Millisecond)
-	defer cancel()
-	_, err = h.applier.db.Conn(shortCtx)
-	suite.Require().ErrorIs(err, context.DeadlineExceeded)
+	// Giving the RENAME's connection back waits for the RENAME to let go of it.
+	released := make(chan struct{})
+	go func() {
+		_ = h.conns.Rename.Close()
+		close(released)
+	}()
+	select {
+	case <-released:
+		suite.FailNow("the RENAME let go of its connection before the lock session was done")
+	case <-time.After(300 * time.Millisecond):
+	}
 
 	h.okToUnlockTable <- &AtomicCutOverRenameHandoff{}
 	suite.Require().NoError(h.waitUnlocked())
 	suite.requireHandoffOutcome(h, metrics.RenameHandoffRenameReturned)
+	select {
+	case <-released:
+	case <-time.After(5 * time.Second):
+		suite.FailNow("the RENAME did not let go of its connection")
+	}
+}
 
-	// Now it is released.
-	freedCtx, cancelFreed := context.WithTimeout(ctx, 5*time.Second)
-	defer cancelFreed()
-	freed, err := h.applier.db.Conn(freedCtx)
+// Reserved connections are alive and distinct; dead ones left in the pool are replaced
+// before the table is locked.
+func (suite *ApplierTestSuite) TestReserveAtomicCutOverConns() {
+	ctx := context.Background()
+	h := suite.lockForCutOver(5, nil)
+	h.okToUnlockTable <- &AtomicCutOverRenameHandoff{Abort: true}
+	suite.Require().NoError(h.waitUnlocked())
+
+	sessionIds := func(conns *AtomicCutOverConns) []int64 {
+		var ids []int64
+		for _, conn := range []*gosql.Conn{conns.Lock, conns.Rename, conns.Checks} {
+			var id int64
+			suite.Require().NoError(conn.QueryRowContext(ctx, "SELECT CONNECTION_ID()").Scan(&id))
+			ids = append(ids, id)
+		}
+		return ids
+	}
+	h.conns.Release()
+
+	first, err := h.applier.ReserveAtomicCutOverConns(ctx)
 	suite.Require().NoError(err)
-	suite.Require().NoError(freed.Close())
+	firstIds := sessionIds(first)
+	suite.Require().Len(slices.Compact(slices.Sorted(slices.Values(firstIds))), 3)
+	first.Release()
+
+	// The server drops the idle connections.
+	for _, id := range firstIds {
+		_, err := suite.db.ExecContext(ctx, fmt.Sprintf("KILL %d", id))
+		suite.Require().NoError(err)
+	}
+	second, err := h.applier.ReserveAtomicCutOverConns(ctx)
+	suite.Require().NoError(err)
+	defer second.Release()
+	for _, id := range sessionIds(second) {
+		suite.Require().NotContains(firstIds, id)
+	}
+}
+
+// While the original table is locked for cut-over, no heartbeats are written.
+func (suite *ApplierTestSuite) TestHeartbeatPausesDuringCutOverCriticalSection() {
+	ctx := context.Background()
+	_, err := suite.db.ExecContext(ctx, fmt.Sprintf("CREATE TABLE %s (id INT PRIMARY KEY)", getTestTableName()))
+	suite.Require().NoError(err)
+
+	connectionConfig, err := getTestConnectionConfig(ctx, suite.mysqlContainer)
+	suite.Require().NoError(err)
+	migrationContext := newTestMigrationContext()
+	migrationContext.ApplierConnectionConfig = connectionConfig
+	migrationContext.SetConnectionConfig("innodb")
+	migrationContext.HeartbeatIntervalMilliseconds = 20
+	applier := NewApplier(migrationContext)
+	defer applier.Teardown()
+	suite.Require().NoError(applier.InitDBConnections())
+	suite.Require().NoError(applier.CreateChangelogTable())
+	defer func() { suite.Require().NoError(applier.DropChangelogTable()) }()
+
+	heartbeat := func() string {
+		var value string
+		err := suite.db.QueryRowContext(ctx, fmt.Sprintf("SELECT value FROM `%s`.`%s` WHERE hint = 'heartbeat'",
+			testMysqlDatabase, migrationContext.GetChangelogTableName())).Scan(&value)
+		if errors.Is(err, gosql.ErrNoRows) {
+			return ""
+		}
+		suite.Require().NoError(err)
+		return value
+	}
+
+	atomic.StoreInt64(&migrationContext.InCutOverCriticalSectionFlag, 1)
+	go applier.InitiateHeartbeat()
+	time.Sleep(200 * time.Millisecond)
+	suite.Require().Empty(heartbeat(), "heartbeat written during the critical section")
+
+	atomic.StoreInt64(&migrationContext.InCutOverCriticalSectionFlag, 0)
+	suite.Require().Eventually(func() bool { return heartbeat() != "" }, 5*time.Second, 20*time.Millisecond)
 }
 
 // An aborted migration must neither keep the lock until the deadline nor release it to
