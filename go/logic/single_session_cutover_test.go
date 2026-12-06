@@ -21,6 +21,7 @@ import (
 	"github.com/github/gh-ost/go/mysql"
 	"github.com/github/gh-ost/go/sql"
 	drivermysql "github.com/go-sql-driver/mysql"
+	"github.com/stretchr/testify/require"
 )
 
 func getTestChangelogTableName() string {
@@ -850,6 +851,49 @@ func (suite *MigratorTestSuite) newSingleSessionTestMigrationContext(alter strin
 	migrationContext.DropServeSocket = true
 	migrationContext.InitiallyDropOldTable = true
 	return migrationContext
+}
+
+func TestSingleSessionWriteFuncsApplyEventsWithoutSleeping(t *testing.T) {
+	migrationContext := base.NewMigrationContext()
+	migrationContext.CutOverType = base.CutOverSingleSessionAtomic
+	migrator := NewMigrator(migrationContext, "0.0.0")
+	migrator.throttler = NewThrottler(migrationContext, nil, nil, "0.0.0")
+	idle := make(chan struct{}, 1)
+	original := writeFuncsIdle
+	t.Cleanup(func() { writeFuncsIdle = original })
+	writeFuncsIdle = func() {
+		select {
+		case idle <- struct{}{}:
+		default:
+		}
+	}
+
+	stopped := make(chan error, 1)
+	go func() { stopped <- migrator.executeWriteFuncs() }()
+	defer func() {
+		atomic.StoreInt64(&migrator.finishedMigrating, 1)
+		require.NoError(t, <-stopped)
+	}()
+
+	// Both queues are empty, so the loop goes idle
+	select {
+	case <-idle:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the write loop did not go idle")
+	}
+	applied := make(chan time.Duration, 1)
+	queuedAt := time.Now()
+	var applyEventFunc tableWriteFunc = func() error {
+		applied <- time.Since(queuedAt)
+		return nil
+	}
+	migrator.applyEventsQueue <- newApplyEventStructByFunc(&applyEventFunc)
+	select {
+	case latency := <-applied:
+		require.Less(t, latency, 300*time.Millisecond)
+	case <-time.After(5 * time.Second):
+		t.Fatal("the event was not applied")
+	}
 }
 
 func (suite *MigratorTestSuite) TestMigrateWithSingleSessionAtomicCutOver() {

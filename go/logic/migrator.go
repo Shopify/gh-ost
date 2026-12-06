@@ -28,6 +28,9 @@ var (
 	ErrMigrationNotAllowedOnMaster    = errors.New("it seems like this migration attempt to run directly on master. Preferably it would be executed on a replica (this reduces load from the master). To proceed please provide --allow-on-master")
 	RetrySleepFn                      = time.Sleep
 	checkpointTimeout                 = 2 * time.Second
+
+	// writeFuncsIdle is called when the write loop waits for events; tests replace it to know it's idle
+	writeFuncsIdle = func() {}
 )
 
 type ChangelogState string
@@ -2114,11 +2117,29 @@ func (mgtr *Migrator) executeWriteFuncs() error {
 						// Hmmmmm... nothing in the queue; no events, but also no row copy.
 						// This is possible upon load. Let's just sleep it over.
 						mgtr.migrationContext.Log.Debugf("Getting nothing in the write queue. Sleeping...")
-						time.Sleep(time.Second)
+						if mgtr.migrationContext.CutOverType == base.CutOverSingleSessionAtomic {
+							// Wake up for events though: the cut-over's backlog arrives while the tables are locked
+							if err := mgtr.waitAndApplyEventStruct(); err != nil {
+								return err
+							}
+						} else {
+							time.Sleep(time.Second)
+						}
 					}
 				}
 			}
 		}
+	}
+}
+
+// waitAndApplyEventStruct applies the next event struct, if one arrives within a second
+func (mgtr *Migrator) waitAndApplyEventStruct() error {
+	writeFuncsIdle()
+	select {
+	case eventStruct := <-mgtr.applyEventsQueue:
+		return mgtr.onApplyEventStruct(eventStruct)
+	case <-time.After(time.Second):
+		return nil
 	}
 }
 
