@@ -101,6 +101,8 @@ type Migrator struct {
 	//  excessive work happens at the end of the iteration as new copy-jobs arrive before realizing the copy is complete
 	copyRowsQueue    chan tableWriteFunc
 	applyEventsQueue chan *applyEventStruct
+	// onWriteFuncsIdle, if set, is called when the write loop waits for events; tests set it to know it's idle
+	onWriteFuncsIdle func()
 
 	finishedMigrating int64
 }
@@ -957,6 +959,8 @@ func (mgtr *Migrator) cutOver() (err error) {
 		err = mgtr.atomicCutOver()
 	case base.CutOverTwoStep:
 		err = mgtr.cutOverTwoStep()
+	case base.CutOverSingleSessionAtomic:
+		err = mgtr.singleSessionAtomicCutOver()
 	default:
 		return mgtr.migrationContext.Log.Fatalf("Unknown cut-over type: %d; should never get here!", mgtr.migrationContext.CutOverType)
 	}
@@ -967,6 +971,16 @@ func (mgtr *Migrator) cutOver() (err error) {
 // Inject the "AllEventsUpToLockProcessed" state hint, wait for it to appear in the binary logs,
 // make sure the queue is drained.
 func (mgtr *Migrator) waitForEventsUpToLock() error {
+	if err := mgtr.injectAndWaitForEventsUpToLock(mgtr.applier.WriteChangelogState, nil); err != nil {
+		return err
+	}
+	mgtr.reportStatus(ForcePrintStatusAndHintRule)
+	return nil
+}
+
+// injectAndWaitForEventsUpToLock writes the state hint with writeState and waits for it to be processed.
+// It returns early if giveUp receives an error.
+func (mgtr *Migrator) injectAndWaitForEventsUpToLock(writeState func(value string) (string, error), giveUp <-chan error) error {
 	timeout := time.NewTimer(time.Second * time.Duration(mgtr.migrationContext.CutOverLockTimeoutSeconds))
 
 	mgtr.migrationContext.MarkPointOfInterest()
@@ -974,7 +988,7 @@ func (mgtr *Migrator) waitForEventsUpToLock() error {
 
 	allEventsUpToLockProcessedChallenge := fmt.Sprintf("%s:%d", string(AllEventsUpToLockProcessed), waitForEventsUpToLockStartTime.UnixNano())
 	mgtr.migrationContext.Log.Infof("Writing changelog state: %+v", allEventsUpToLockProcessedChallenge)
-	if _, err := mgtr.applier.WriteChangelogState(allEventsUpToLockProcessedChallenge); err != nil {
+	if _, err := writeState(allEventsUpToLockProcessedChallenge); err != nil {
 		return err
 	}
 	mgtr.migrationContext.Log.Infof("Waiting for events up to lock")
@@ -985,6 +999,10 @@ func (mgtr *Migrator) waitForEventsUpToLock() error {
 		case <-timeout.C:
 			{
 				return mgtr.migrationContext.Log.Errorf("timeout while waiting for events up to lock")
+			}
+		case err := <-giveUp:
+			{
+				return mgtr.migrationContext.Log.Errorf("gave up waiting for events up to lock: %+v", err)
 			}
 		case lockProcessed = <-mgtr.allEventsUpToLockProcessed:
 			{
@@ -1001,8 +1019,6 @@ func (mgtr *Migrator) waitForEventsUpToLock() error {
 	waitForEventsUpToLockDuration := time.Since(waitForEventsUpToLockStartTime)
 
 	mgtr.migrationContext.Log.Infof("Done waiting for events up to lock; duration=%+v", waitForEventsUpToLockDuration)
-	mgtr.reportStatus(ForcePrintStatusAndHintRule)
-
 	return nil
 }
 
@@ -1159,6 +1175,62 @@ func (mgtr *Migrator) atomicCutOver() (err error) {
 	// ooh nice! We're actually truly and thankfully done
 	lockAndRenameDuration := mgtr.migrationContext.RenameTablesEndTime.Sub(mgtr.migrationContext.LockTablesStartTime)
 	mgtr.migrationContext.Log.Infof("Lock & rename duration: %s. During mgtr time, queries on %s were blocked", lockAndRenameDuration, sql.EscapeName(mgtr.migrationContext.OriginalTableName))
+	return nil
+}
+
+// singleSessionAtomicCutOver locks the original, ghost and marker tables from one session,
+// applies what's left of last DML entries through it, and swaps the tables from it under the lock,
+// which MySQL 8.0.13+ allows. Queries on the original table block until the tables are unlocked.
+func (mgtr *Migrator) singleSessionAtomicCutOver() (err error) {
+	atomic.StoreInt64(&mgtr.migrationContext.InCutOverCriticalSectionFlag, 1)
+	defer atomic.StoreInt64(&mgtr.migrationContext.InCutOverCriticalSectionFlag, 0)
+	atomic.StoreInt64(&mgtr.migrationContext.AllEventsUpToLockProcessedInjectedFlag, 0)
+
+	phaseStartTime := time.Now()
+	if err := mgtr.applier.SingleSessionCutOverLock(); err != nil {
+		metrics.RecordCutOverPhase(mgtr.migrationContext.Metrics, metrics.CutOverPhaseOriginalTableLock, time.Since(phaseStartTime), err)
+		return mgtr.migrationContext.Log.Errore(err)
+	}
+	metrics.RecordCutOverPhase(mgtr.migrationContext.Metrics, metrics.CutOverPhaseOriginalTableLock, time.Since(phaseStartTime), nil)
+
+	swapErr := mgtr.swapTablesUnderSingleSessionLock()
+
+	unlockStartTime := time.Now()
+	unlockErr := mgtr.applier.SingleSessionCutOverRelease()
+	metrics.RecordCutOverPhase(mgtr.migrationContext.Metrics, metrics.CutOverPhaseUnlock, time.Since(unlockStartTime), unlockErr)
+	lockDuration := time.Since(mgtr.migrationContext.LockTablesStartTime)
+
+	if swapErr != nil {
+		if errors.Is(swapErr, errSingleSessionRenameOutcomeUnknown) || errors.Is(swapErr, errSingleSessionGhostTriggersLeftBehind) {
+			// Retrying would only hide this error behind the tables or triggers not being where they're expected
+			mgtr.abort(swapErr)
+		}
+		return mgtr.migrationContext.Log.Errore(swapErr)
+	}
+	if unlockErr != nil {
+		mgtr.migrationContext.Log.Warningf("Tables were swapped, but releasing the locks failed; closed the session instead: %+v", unlockErr)
+	}
+	mgtr.migrationContext.Log.Infof("Lock & rename duration: %s. During this time, queries on %s were blocked", lockDuration, sql.EscapeName(mgtr.migrationContext.OriginalTableName))
+	// Printing status writes to the changelog table, so do it once unlocked
+	mgtr.reportStatus(ForcePrintStatusAndHintRule)
+	return nil
+}
+
+// swapTablesUnderSingleSessionLock waits for the backlog to be applied, then swaps the tables
+func (mgtr *Migrator) swapTablesUnderSingleSessionLock() error {
+	// Give up as soon as a DML batch fails on the locked session: unlocking hands
+	// DML back to the pool, where the batch can be retried.
+	if err := mgtr.injectAndWaitForEventsUpToLock(mgtr.applier.SingleSessionCutOverWriteMarker, mgtr.applier.SingleSessionCutOverDMLFailed()); err != nil {
+		return err
+	}
+	phaseStartTime := time.Now()
+	mgtr.migrationContext.RenameTablesStartTime = phaseStartTime
+	if err := mgtr.applier.SingleSessionCutOverSwapTables(); err != nil {
+		metrics.RecordCutOverPhase(mgtr.migrationContext.Metrics, metrics.CutOverPhaseMagicRename, time.Since(phaseStartTime), err)
+		return err
+	}
+	mgtr.migrationContext.RenameTablesEndTime = time.Now()
+	metrics.RecordCutOverPhase(mgtr.migrationContext.Metrics, metrics.CutOverPhaseMagicRename, mgtr.migrationContext.RenameTablesEndTime.Sub(phaseStartTime), nil)
 	return nil
 }
 
@@ -1550,6 +1622,17 @@ func (mgtr *Migrator) initiateStreaming() error {
 			return mgtr.onChangelogEvent(dmlEntry)
 		},
 	)
+	if mgtr.migrationContext.CutOverType == base.CutOverSingleSessionAtomic {
+		// The single-session cut-over writes its state to the marker table
+		mgtr.eventsStreamer.AddListener(
+			false,
+			mgtr.migrationContext.DatabaseName,
+			mgtr.migrationContext.GetCutOverMarkerTableName(),
+			func(dmlEntry *binlog.BinlogEntry) error {
+				return mgtr.onChangelogEvent(dmlEntry)
+			},
+		)
+	}
 
 	go func() {
 		mgtr.migrationContext.Log.Debugf("Beginning streaming")
@@ -1653,6 +1736,12 @@ func (mgtr *Migrator) initiateApplier() error {
 			}
 		}
 		if _, err := mgtr.applier.WriteChangelogState(string(GhostTableMigrated)); err != nil {
+			return err
+		}
+	}
+	if mgtr.migrationContext.CutOverType == base.CutOverSingleSessionAtomic {
+		if err := mgtr.applier.CreateCutOverMarkerTable(); err != nil {
+			mgtr.migrationContext.Log.Errorf("unable to create cut-over marker table, see further error details. Bailing out")
 			return err
 		}
 	}
@@ -2027,11 +2116,31 @@ func (mgtr *Migrator) executeWriteFuncs() error {
 						// Hmmmmm... nothing in the queue; no events, but also no row copy.
 						// This is possible upon load. Let's just sleep it over.
 						mgtr.migrationContext.Log.Debugf("Getting nothing in the write queue. Sleeping...")
-						time.Sleep(time.Second)
+						if mgtr.migrationContext.CutOverType == base.CutOverSingleSessionAtomic {
+							// Wake up for events though: the cut-over's backlog arrives while the tables are locked
+							if err := mgtr.waitAndApplyEventStruct(); err != nil {
+								return err
+							}
+						} else {
+							time.Sleep(time.Second)
+						}
 					}
 				}
 			}
 		}
+	}
+}
+
+// waitAndApplyEventStruct applies the next event struct, if one arrives within a second
+func (mgtr *Migrator) waitAndApplyEventStruct() error {
+	if mgtr.onWriteFuncsIdle != nil {
+		mgtr.onWriteFuncsIdle()
+	}
+	select {
+	case eventStruct := <-mgtr.applyEventsQueue:
+		return mgtr.onApplyEventStruct(eventStruct)
+	case <-time.After(time.Second):
+		return nil
 	}
 }
 
@@ -2083,6 +2192,11 @@ func (mgtr *Migrator) finalCleanup() error {
 
 	if err := mgtr.retryOperation(mgtr.applier.DropChangelogTable); err != nil {
 		return err
+	}
+	if mgtr.migrationContext.CutOverType == base.CutOverSingleSessionAtomic {
+		if err := mgtr.retryOperation(mgtr.applier.DropCutOverMarkerTable); err != nil {
+			return err
+		}
 	}
 	if mgtr.migrationContext.OkToDropTable && !mgtr.migrationContext.TestOnReplica {
 		if err := mgtr.retryOperation(mgtr.applier.DropOldTable); err != nil {

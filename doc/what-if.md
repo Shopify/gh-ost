@@ -14,10 +14,11 @@ Thus, the replica will transform the master's SBR binlogs into RBR binlogs. `gh-
 
 ### What if gh-ost crashes halfway through, or I kill it?
 
-Unlike trigger-based solutions, there's nothing urgent to clean up in the event `gh-ost` bails out or gets killed. There are the two tables creates by `gh-ost`:
+Unlike trigger-based solutions, there's nothing urgent to clean up in the event `gh-ost` bails out or gets killed. These are the tables created by `gh-ost`:
 
 - The _ghost_ table: `_yourtablename_gho`
 - The _changelog_ table: `_yourtablename_ghc`
+- With `--cut-over=single-session-atomic`, the _cut-over marker_ table: `_yourtablename_ghm`
 
 You may instruct `gh-ost` to drop these tables upon startup; or better yet, you drop them.
 

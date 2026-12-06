@@ -42,3 +42,11 @@ Pass the `-t` flag to run the tests with a toxiproxy between gh-ost and the MySQ
 ./script/docker-gh-ost-replica-tests up -t
 ./script/docker-gh-ost-replica-tests run -t
 ```
+
+Pass `-c` to run the tests with another `--cut-over`. `single-session-atomic` needs MySQL 8.0.13 or later.
+
+```shell
+# run tests with the single-session atomic cut-over
+TEST_MYSQL_IMAGE="mysql:8.4.3" ./script/docker-gh-ost-replica-tests up
+./script/docker-gh-ost-replica-tests run -c single-session-atomic
+```

@@ -177,3 +177,15 @@ func TestStreamEventsGTIDMetrics(t *testing.T) {
 		})
 	}
 }
+
+func TestIsRelevantTable(t *testing.T) {
+	reader := transactionTestReader(false)
+	require.True(t, reader.isRelevantTable("testdb", "testing"))
+	require.True(t, reader.isRelevantTable("testdb", "_testing_ghc"))
+	require.False(t, reader.isRelevantTable("testdb", "_testing_ghm"))
+	require.False(t, reader.isRelevantTable("otherdb", "testing"))
+
+	reader.migrationContext.CutOverType = base.CutOverSingleSessionAtomic
+	require.True(t, reader.isRelevantTable("testdb", "_testing_ghm"))
+	require.False(t, reader.isRelevantTable("otherdb", "_testing_ghm"))
+}

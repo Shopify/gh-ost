@@ -33,8 +33,26 @@ import (
 )
 
 const (
-	GhostChangelogTableComment = "gh-ost changelog"
-	atomicCutOverMagicHint     = "ghost-cut-over-sentry"
+	GhostChangelogTableComment     = "gh-ost changelog"
+	GhostCutOverMarkerTableComment = "gh-ost cut-over marker"
+	atomicCutOverMagicHint         = "ghost-cut-over-sentry"
+)
+
+var (
+	errSingleSessionRenameOutcomeUnknown    = errors.New("could not tell whether the cut-over RENAME went through")
+	errSingleSessionGhostTriggersLeftBehind = errors.New("could not drop the triggers created on the ghost table")
+
+	// singleSessionRename runs the cut-over RENAME; tests replace it to lose the response
+	singleSessionRename = func(ctx context.Context, conn *gosql.Conn, query string) error {
+		_, err := conn.ExecContext(ctx, query)
+		return err
+	}
+
+	// singleSessionCommit commits on the locked session; tests replace it to lose the response
+	singleSessionCommit = func(ctx context.Context, conn *gosql.Conn) error {
+		_, err := conn.ExecContext(ctx, `commit /* gh-ost */`)
+		return err
+	}
 )
 
 // ErrNoCheckpointFound is returned when an empty checkpoint table is queried.
@@ -93,6 +111,12 @@ type Applier struct {
 	migrationLockName string
 	migrationLockStop chan struct{}
 	migrationLockDone chan struct{}
+
+	singleSessionCutOverConn   *gosql.Conn
+	singleSessionCutOverConnId int64
+	dmlApplyMutex              sync.Mutex
+	dmlConnOverride            *gosql.Conn
+	dmlConnOverrideFailed      chan error
 }
 
 func NewApplier(migrationContext *base.MigrationContext) *Applier {
@@ -138,6 +162,10 @@ func (apl *Applier) InitDBConnections() (err error) {
 		return err
 	}
 	apl.migrationContext.ApplierMySQLVersion = version
+	if apl.migrationContext.CutOverType == base.CutOverSingleSessionAtomic && !mysql.SupportsRenameUnderLockTables(version) {
+		// Fail now rather than at cut-over time, after the row copy
+		return fmt.Errorf("--cut-over=single-session-atomic requires MySQL 8.0.13 or later, but the applier is running %s", version)
+	}
 	if err := apl.validateAndReadGlobalVariables(); err != nil {
 		return err
 	}
@@ -659,12 +687,9 @@ func (apl *Applier) AlterGhostAutoIncrement() error {
 	return nil
 }
 
-// CreateChangelogTable creates the changelog table on the applier host
-func (apl *Applier) CreateChangelogTable() error {
-	if err := apl.DropChangelogTable(); err != nil {
-		return err
-	}
-	query := fmt.Sprintf(`create /* gh-ost */ table %s.%s (
+// changelogTableQuery returns the create table query for a table with the changelog table's columns
+func (apl *Applier) changelogTableQuery(tableName, comment string) string {
+	return fmt.Sprintf(`create /* gh-ost */ table %s.%s (
 			id bigint unsigned auto_increment,
 			last_update timestamp not null DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
 			hint varchar(64) charset ascii not null,
@@ -673,9 +698,17 @@ func (apl *Applier) CreateChangelogTable() error {
 			unique key hint_uidx(hint)
 		) auto_increment=256 comment='%s'`,
 		sql.EscapeName(apl.migrationContext.DatabaseName),
-		sql.EscapeName(apl.migrationContext.GetChangelogTableName()),
-		GhostChangelogTableComment,
+		sql.EscapeName(tableName),
+		comment,
 	)
+}
+
+// CreateChangelogTable creates the changelog table on the applier host
+func (apl *Applier) CreateChangelogTable() error {
+	if err := apl.DropChangelogTable(); err != nil {
+		return err
+	}
+	query := apl.changelogTableQuery(apl.migrationContext.GetChangelogTableName(), GhostChangelogTableComment)
 	apl.migrationContext.Log.Infof("Creating changelog table %s.%s",
 		sql.EscapeName(apl.migrationContext.DatabaseName),
 		sql.EscapeName(apl.migrationContext.GetChangelogTableName()),
@@ -684,6 +717,23 @@ func (apl *Applier) CreateChangelogTable() error {
 		return err
 	}
 	apl.migrationContext.Log.Infof("Changelog table created")
+	return nil
+}
+
+// CreateCutOverMarkerTable creates the single-session cut-over marker table on the applier host
+func (apl *Applier) CreateCutOverMarkerTable() error {
+	if err := apl.DropCutOverMarkerTable(); err != nil {
+		return err
+	}
+	query := apl.changelogTableQuery(apl.migrationContext.GetCutOverMarkerTableName(), GhostCutOverMarkerTableComment)
+	apl.migrationContext.Log.Infof("Creating cut-over marker table %s.%s",
+		sql.EscapeName(apl.migrationContext.DatabaseName),
+		sql.EscapeName(apl.migrationContext.GetCutOverMarkerTableName()),
+	)
+	if _, err := sqlutils.ExecNoPrepare(apl.db, query); err != nil {
+		return err
+	}
+	apl.migrationContext.Log.Infof("Cut-over marker table created")
 	return nil
 }
 
@@ -792,7 +842,7 @@ func (apl *Applier) DropTriggersFromGhost() error {
 }
 
 // createTriggers creates the triggers on the applied host
-func (apl *Applier) createTriggers(tableName string) error {
+func (apl *Applier) createTriggers(tableName string, exec func(query string) error) error {
 	if len(apl.migrationContext.Triggers) > 0 {
 		for _, trigger := range apl.migrationContext.Triggers {
 			triggerName := apl.migrationContext.GetGhostTriggerName(trigger.Name)
@@ -810,7 +860,7 @@ func (apl *Applier) createTriggers(tableName string) error {
 				sql.EscapeName(apl.migrationContext.DatabaseName),
 				sql.EscapeName(tableName),
 			)
-			if _, err := sqlutils.ExecNoPrepare(apl.db, query); err != nil {
+			if err := exec(query); err != nil {
 				return err
 			}
 		}
@@ -821,13 +871,20 @@ func (apl *Applier) createTriggers(tableName string) error {
 
 // CreateTriggers creates the original triggers on applier host
 func (apl *Applier) CreateTriggersOnGhost() error {
-	err := apl.createTriggers(apl.migrationContext.GetGhostTableName())
-	return err
+	return apl.createTriggers(apl.migrationContext.GetGhostTableName(), func(query string) error {
+		_, err := sqlutils.ExecNoPrepare(apl.db, query)
+		return err
+	})
 }
 
 // DropChangelogTable drops the changelog table on the applier host
 func (apl *Applier) DropChangelogTable() error {
 	return apl.dropTable(apl.migrationContext.GetChangelogTableName())
+}
+
+// DropCutOverMarkerTable drops the cut-over marker table on the applier host
+func (apl *Applier) DropCutOverMarkerTable() error {
+	return apl.dropTable(apl.migrationContext.GetCutOverMarkerTableName())
 }
 
 // DropCheckpointTable drops the checkpoint table on applier host
@@ -848,6 +905,13 @@ func (apl *Applier) DropGhostTable() error {
 // WriteChangelog writes a value to the changelog table.
 // It returns the hint as given, for convenience
 func (apl *Applier) WriteChangelog(hint, value string) (string, error) {
+	query, args := apl.changelogWriteQuery(apl.migrationContext.GetChangelogTableName(), hint, value)
+	_, err := sqlutils.ExecNoPrepare(apl.db, query, args...)
+	return hint, err
+}
+
+// changelogWriteQuery returns the query and args that write a hint's value to tableName
+func (apl *Applier) changelogWriteQuery(tableName, hint, value string) (string, []any) {
 	explicitId := 0
 	switch hint {
 	case "heartbeat":
@@ -868,10 +932,9 @@ func (apl *Applier) WriteChangelog(hint, value string) (string, error) {
 			last_update=NOW(),
 			value=VALUES(value)`,
 		sql.EscapeName(apl.migrationContext.DatabaseName),
-		sql.EscapeName(apl.migrationContext.GetChangelogTableName()),
+		sql.EscapeName(tableName),
 	)
-	_, err := sqlutils.ExecNoPrepare(apl.db, query, explicitId, hint, value)
-	return hint, err
+	return query, []any{explicitId, hint, value}
 }
 
 func (apl *Applier) WriteAndLogChangelog(hint, value string) (string, error) {
@@ -1701,6 +1764,271 @@ func (apl *Applier) AtomicCutoverRename(sessionIdChan chan int64, tablesRenamed 
 	return nil
 }
 
+// SingleSessionCutOverLock locks the original, ghost and cut-over marker tables for write
+// from a dedicated session, through which binlog DML is then applied.
+// On success, the caller must call SingleSessionCutOverRelease.
+func (apl *Applier) SingleSessionCutOverLock() (err error) {
+	ctx := context.Background()
+
+	// The RENAME needs the old table name to be free; check before clients queue up behind the lock
+	if err := apl.DropAtomicCutOverSentryTableIfExists(); err != nil {
+		return err
+	}
+
+	conn, err := apl.db.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if err != nil {
+			discardConn(conn)
+		}
+	}()
+
+	var sessionId int64
+	if err := conn.QueryRowContext(ctx, `select /* gh-ost */ connection_id()`).Scan(&sessionId); err != nil {
+		return err
+	}
+
+	// wait_timeout releases the locks should gh-ost go away.
+	// autocommit=0 since START TRANSACTION would release the locks.
+	lockWaitTimeoutSeconds := apl.migrationContext.CutOverLockTimeoutSeconds
+	waitTimeoutSeconds := apl.migrationContext.CutOverLockTimeoutSeconds * 3
+	apl.migrationContext.Log.Infof("Setting single-session cut-over lock timeout to %d seconds and idle timeout to %d seconds on session %d",
+		lockWaitTimeoutSeconds, waitTimeoutSeconds, sessionId,
+	)
+	query := fmt.Sprintf(`set /* gh-ost */ session lock_wait_timeout:=%d, wait_timeout:=%d, autocommit:=0`,
+		lockWaitTimeoutSeconds, waitTimeoutSeconds,
+	)
+	if _, err := conn.ExecContext(ctx, query); err != nil {
+		return err
+	}
+
+	tableName := func(name string) string {
+		return fmt.Sprintf("%s.%s", sql.EscapeName(apl.migrationContext.DatabaseName), sql.EscapeName(name))
+	}
+	originalTable := tableName(apl.migrationContext.OriginalTableName)
+	ghostTable := tableName(apl.migrationContext.GetGhostTableName())
+	markerTable := tableName(apl.migrationContext.GetCutOverMarkerTableName())
+	query = fmt.Sprintf(`lock /* gh-ost */ tables %s write, %s write, %s write`, originalTable, ghostTable, markerTable)
+	apl.migrationContext.Log.Infof("Locking %s, %s, %s from session %d", originalTable, ghostTable, markerTable, sessionId)
+
+	// No pooled DML batch may end up waiting on the ghost table lock
+	apl.dmlApplyMutex.Lock()
+	defer apl.dmlApplyMutex.Unlock()
+
+	apl.migrationContext.LockTablesStartTime = time.Now()
+	if _, err := conn.ExecContext(ctx, query); err != nil {
+		return err
+	}
+	apl.singleSessionCutOverConn = conn
+	apl.singleSessionCutOverConnId = sessionId
+	apl.dmlConnOverride = conn
+	apl.dmlConnOverrideFailed = make(chan error, 1)
+	apl.migrationContext.Log.Infof("Tables locked")
+	return nil
+}
+
+// SingleSessionCutOverDMLFailed returns a channel that receives the error of the first
+// DML batch to fail on the locked session during the current cut-over attempt
+func (apl *Applier) SingleSessionCutOverDMLFailed() <-chan error {
+	apl.dmlApplyMutex.Lock()
+	defer apl.dmlApplyMutex.Unlock()
+	return apl.dmlConnOverrideFailed
+}
+
+// SingleSessionCutOverWriteMarker writes a state value to the cut-over marker table from the locked session.
+// It returns the hint, for convenience
+func (apl *Applier) SingleSessionCutOverWriteMarker(value string) (string, error) {
+	const hint = "state"
+	conn := apl.singleSessionCutOverConn
+	if conn == nil {
+		return hint, fmt.Errorf("SingleSessionCutOverWriteMarker: tables are not locked")
+	}
+
+	// Commit the marker on its own, not as part of a DML batch
+	apl.dmlApplyMutex.Lock()
+	defer apl.dmlApplyMutex.Unlock()
+
+	tx := &lockedSessionTx{conn: conn}
+	query, args := apl.changelogWriteQuery(apl.migrationContext.GetCutOverMarkerTableName(), hint, value)
+	if _, err := conn.ExecContext(context.Background(), query, args...); err != nil {
+		_ = tx.Rollback()
+		return hint, err
+	}
+	return hint, tx.Commit()
+}
+
+// stopDMLConnOverride hands DML application back to the connection pool
+func (apl *Applier) stopDMLConnOverride() {
+	apl.dmlApplyMutex.Lock()
+	defer apl.dmlApplyMutex.Unlock()
+	apl.dmlConnOverride = nil
+}
+
+// SingleSessionCutOverSwapTables renames original->old and ghost->original from the locked session
+func (apl *Applier) SingleSessionCutOverSwapTables() error {
+	conn := apl.singleSessionCutOverConn
+	if conn == nil {
+		return fmt.Errorf("SingleSessionCutOverSwapTables: tables are not locked")
+	}
+	ctx := context.Background()
+	onLockedSession := func(query string) error {
+		_, err := conn.ExecContext(ctx, query)
+		return err
+	}
+
+	// Hand DML back to the pool, but apply none until the ghost table's triggers are either
+	// on the original table or dropped again, so that they never fire on replayed rows
+	apl.dmlApplyMutex.Lock()
+	defer apl.dmlApplyMutex.Unlock()
+	apl.dmlConnOverride = nil
+
+	if apl.migrationContext.IncludeTriggers && len(apl.migrationContext.Triggers) > 0 {
+		// The ghost table is locked, so its triggers must be created from this session
+		if err := apl.createTriggers(apl.migrationContext.GetGhostTableName(), onLockedSession); err != nil {
+			return apl.dropGhostTriggersAfter(err, onLockedSession)
+		}
+	}
+
+	query := fmt.Sprintf(`rename /* gh-ost */ table %s.%s to %s.%s, %s.%s to %s.%s`,
+		sql.EscapeName(apl.migrationContext.DatabaseName),
+		sql.EscapeName(apl.migrationContext.OriginalTableName),
+		sql.EscapeName(apl.migrationContext.DatabaseName),
+		sql.EscapeName(apl.migrationContext.GetOldTableName()),
+		sql.EscapeName(apl.migrationContext.DatabaseName),
+		sql.EscapeName(apl.migrationContext.GetGhostTableName()),
+		sql.EscapeName(apl.migrationContext.DatabaseName),
+		sql.EscapeName(apl.migrationContext.OriginalTableName),
+	)
+	apl.migrationContext.Log.Infof("Renaming tables under lock: %s", query)
+	if err := singleSessionRename(ctx, conn, query); err != nil {
+		// The RENAME is atomic: if MySQL rejected it, nothing was renamed
+		var mysqlErr *drivermysql.MySQLError
+		if errors.As(err, &mysqlErr) {
+			return apl.dropGhostTriggersAfter(err, onLockedSession)
+		}
+		apl.migrationContext.Log.Warningf("Lost the response to the RENAME, checking whether it went through: %+v", err)
+		swapped, checkErr := apl.singleSessionCutOverSwapped()
+		if checkErr != nil {
+			return fmt.Errorf("%w; check which of %s and %s exist before running gh-ost again: %w (RENAME error: %w)",
+				errSingleSessionRenameOutcomeUnknown,
+				sql.EscapeName(apl.migrationContext.GetGhostTableName()),
+				sql.EscapeName(apl.migrationContext.GetOldTableName()),
+				checkErr, err,
+			)
+		}
+		if !swapped {
+			// The locked session is gone, so drop them through the pool
+			return apl.dropGhostTriggersAfter(fmt.Errorf("the RENAME didn't go through: %w", err), func(query string) error {
+				_, err := apl.db.ExecContext(ctx, query)
+				return err
+			})
+		}
+		apl.migrationContext.Log.Infof("The RENAME went through")
+	}
+	apl.migrationContext.Log.Infof("Tables renamed")
+	return nil
+}
+
+// dropGhostTriggersAfter drops the triggers created on the ghost table once the swap failed with err,
+// so that they neither fire on replayed rows nor fail the next attempt's CREATE TRIGGER
+func (apl *Applier) dropGhostTriggersAfter(err error, exec func(query string) error) error {
+	if !apl.migrationContext.IncludeTriggers || len(apl.migrationContext.Triggers) == 0 {
+		return err
+	}
+	for _, trigger := range apl.migrationContext.Triggers {
+		triggerName := sql.EscapeName(apl.migrationContext.GetGhostTriggerName(trigger.Name))
+		query := fmt.Sprintf(`drop /* gh-ost */ trigger if exists %s.%s`, sql.EscapeName(apl.migrationContext.DatabaseName), triggerName)
+		if dropErr := exec(query); dropErr != nil {
+			return fmt.Errorf("%w: dropping %s: %w (cut-over error: %w)", errSingleSessionGhostTriggersLeftBehind, triggerName, dropErr, err)
+		}
+	}
+	apl.migrationContext.Log.Infof("Dropped the triggers created on %s", sql.EscapeName(apl.migrationContext.GetGhostTableName()))
+	return err
+}
+
+// singleSessionCutOverSwapped tells whether the RENAME went through, by which tables exist.
+// It ends the locked session first, so that the RENAME has either been applied or rolled back.
+func (apl *Applier) singleSessionCutOverSwapped() (bool, error) {
+	ctx := context.Background()
+	sessionId := apl.singleSessionCutOverConnId
+	if _, err := apl.db.ExecContext(ctx, fmt.Sprintf(`kill /* gh-ost */ %d`, sessionId)); err != nil {
+		// ER_NO_SUCH_THREAD: the session is gone already
+		var mysqlErr *drivermysql.MySQLError
+		if !errors.As(err, &mysqlErr) || mysqlErr.Number != 1094 {
+			return false, err
+		}
+	}
+	// MySQL would end the session after its wait_timeout anyway
+	deadline := time.Now().Add(time.Duration(apl.migrationContext.CutOverLockTimeoutSeconds*3) * time.Second)
+	for {
+		var sessions int
+		if err := apl.db.QueryRowContext(ctx, `select /* gh-ost */ count(*) from information_schema.processlist where id = ?`, sessionId).Scan(&sessions); err != nil {
+			return false, err
+		}
+		if sessions == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			return false, fmt.Errorf("session %d is still running", sessionId)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+
+	ghostTable := apl.migrationContext.GetGhostTableName()
+	oldTable := apl.migrationContext.GetOldTableName()
+	var ghostExists, oldExists bool
+	query := `select /* gh-ost */ table_name as name from information_schema.tables where table_schema = ? and table_name in (?, ?)`
+	err := sqlutils.QueryRowsMap(apl.db, query, func(m sqlutils.RowMap) error {
+		name := m.GetString("name")
+		ghostExists = ghostExists || strings.EqualFold(name, ghostTable)
+		oldExists = oldExists || strings.EqualFold(name, oldTable)
+		return nil
+	}, apl.migrationContext.DatabaseName, ghostTable, oldTable)
+	if err != nil {
+		return false, err
+	}
+	switch {
+	case oldExists && !ghostExists:
+		return true, nil
+	case ghostExists && !oldExists:
+		return false, nil
+	}
+	return false, fmt.Errorf("found %s: %t, found %s: %t", sql.EscapeName(ghostTable), ghostExists, sql.EscapeName(oldTable), oldExists)
+}
+
+// SingleSessionCutOverRelease unlocks the tables and closes the locked session.
+// It's a no-op when no tables are locked.
+func (apl *Applier) SingleSessionCutOverRelease() error {
+	apl.stopDMLConnOverride()
+	conn := apl.singleSessionCutOverConn
+	if conn == nil {
+		return nil
+	}
+	apl.singleSessionCutOverConn = nil
+	defer discardConn(conn)
+
+	apl.migrationContext.Log.Infof("Releasing single-session cut-over locks")
+	// UNLOCK TABLES commits what's left uncommitted, so it must follow a successful ROLLBACK.
+	// Otherwise closing the session has MySQL roll back and release the locks.
+	ctx := context.Background()
+	if _, err := conn.ExecContext(ctx, `rollback /* gh-ost */`); err != nil {
+		return err
+	}
+	if _, err := conn.ExecContext(ctx, `unlock /* gh-ost */ tables`); err != nil {
+		return err
+	}
+	apl.migrationContext.Log.Infof("Tables unlocked")
+	return nil
+}
+
+// discardConn closes the underlying connection rather than returning it to the pool
+func discardConn(conn *gosql.Conn) {
+	_ = conn.Raw(func(any) error { return driver.ErrBadConn })
+	_ = conn.Close()
+}
+
 func (apl *Applier) ShowStatusVariable(variableName string) (result int64, err error) {
 	query := fmt.Sprintf(`show /* gh-ost */ global status like '%s'`, variableName)
 	if err := apl.db.QueryRow(query).Scan(&variableName, &result); err != nil {
@@ -1762,7 +2090,7 @@ func (apl *Applier) buildDMLEventQuery(dmlEvent *binlog.BinlogDMLEvent) []*dmlBu
 // interleaved after each statement to detect warnings from any statement in the batch.
 // This is used when PanicOnWarnings is enabled to ensure warnings from middle statements
 // are not lost (SHOW WARNINGS only shows warnings from the last statement in a multi-statement batch).
-func (apl *Applier) executeBatchWithWarningChecking(ctx context.Context, tx *gosql.Tx, buildResults []*dmlBuildResult) (int64, error) {
+func (apl *Applier) executeBatchWithWarningChecking(ctx context.Context, tx dmlTx, buildResults []*dmlBuildResult) (int64, error) {
 	// Build query with interleaved SHOW WARNINGS: stmt1; SHOW WARNINGS; stmt2; SHOW WARNINGS; ...
 	var queryBuilder strings.Builder
 	args := make([]interface{}, 0)
@@ -1859,17 +2187,52 @@ func (apl *Applier) executeBatchWithWarningChecking(ctx context.Context, tx *gos
 	return totalDelta, nil
 }
 
+// dmlTx is the transaction a batch of binlog DML events is applied in
+type dmlTx interface {
+	QueryContext(ctx context.Context, query string, args ...any) (*gosql.Rows, error)
+	Commit() error
+	Rollback() error
+}
+
+// lockedSessionTx is a dmlTx on the locked session, which runs with autocommit=0
+// because START TRANSACTION would release the table locks.
+type lockedSessionTx struct {
+	conn *gosql.Conn
+}
+
+func (tx *lockedSessionTx) QueryContext(ctx context.Context, query string, args ...any) (*gosql.Rows, error) {
+	return tx.conn.QueryContext(ctx, query, args...)
+}
+
+func (tx *lockedSessionTx) Commit() error {
+	return singleSessionCommit(context.Background(), tx.conn)
+}
+
+func (tx *lockedSessionTx) Rollback() error {
+	_, err := tx.conn.ExecContext(context.Background(), `rollback /* gh-ost */`)
+	return err
+}
+
 // ApplyDMLEventQueries applies multiple DML queries onto the _ghost_ table
 func (apl *Applier) ApplyDMLEventQueries(dmlEvents [](*binlog.BinlogDMLEvent)) error {
 	var totalDelta int64
 	ctx := context.Background()
 
+	apl.dmlApplyMutex.Lock()
+	defer apl.dmlApplyMutex.Unlock()
+
+	// During a single-session cut-over, only the locked session can write to the ghost table
+	conn := apl.dmlConnOverride
+	lockedSession := conn != nil
+
 	err := func() error {
-		conn, err := apl.db.Conn(ctx)
-		if err != nil {
-			return err
+		var err error
+		if !lockedSession {
+			if conn, err = apl.db.Conn(ctx); err != nil {
+				return err
+			}
+			defer conn.Close()
 		}
-		defer conn.Close()
 
 		sessionQuery := "SET /* gh-ost */ SESSION time_zone = '+00:00'"
 		sessionQuery = fmt.Sprintf("%s, %s", sessionQuery, apl.generateSqlModeQuery())
@@ -1877,9 +2240,15 @@ func (apl *Applier) ApplyDMLEventQueries(dmlEvents [](*binlog.BinlogDMLEvent)) e
 			return err
 		}
 
-		tx, err := conn.BeginTx(ctx, nil)
-		if err != nil {
-			return err
+		var tx dmlTx
+		if lockedSession {
+			tx = &lockedSessionTx{conn: conn}
+		} else {
+			sqlTx, err := conn.BeginTx(ctx, nil)
+			if err != nil {
+				return err
+			}
+			tx = sqlTx
 		}
 		rollback := func(err error) error {
 			tx.Rollback()
@@ -1958,6 +2327,13 @@ func (apl *Applier) ApplyDMLEventQueries(dmlEvents [](*binlog.BinlogDMLEvent)) e
 	}()
 
 	if err != nil {
+		if lockedSession {
+			// The session may be dead; let the cut-over give up on this attempt
+			select {
+			case apl.dmlConnOverrideFailed <- err:
+			default:
+			}
+		}
 		return apl.migrationContext.Log.Errore(err)
 	}
 	// no error
