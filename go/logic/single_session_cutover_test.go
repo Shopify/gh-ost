@@ -89,6 +89,25 @@ func singleSessionTestInsertEvent(id, itemId int) *binlog.BinlogDMLEvent {
 	}
 }
 
+func singleSessionTestUpdateEvent(id, itemId, newItemId int) *binlog.BinlogDMLEvent {
+	return &binlog.BinlogDMLEvent{
+		DatabaseName:      testMysqlDatabase,
+		TableName:         testMysqlTableName,
+		DML:               binlog.UpdateDML,
+		WhereColumnValues: sql.ToColumnValues([]interface{}{id, itemId}),
+		NewColumnValues:   sql.ToColumnValues([]interface{}{id, newItemId}),
+	}
+}
+
+func singleSessionTestDeleteEvent(id, itemId int) *binlog.BinlogDMLEvent {
+	return &binlog.BinlogDMLEvent{
+		DatabaseName:      testMysqlDatabase,
+		TableName:         testMysqlTableName,
+		DML:               binlog.DeleteDML,
+		WhereColumnValues: sql.ToColumnValues([]interface{}{id, itemId}),
+	}
+}
+
 // within runs f, failing the test if it blocks
 func (suite *ApplierTestSuite) within(name string, f func() error) error {
 	done := make(chan error, 1)
@@ -404,6 +423,53 @@ func (suite *ApplierTestSuite) TestSingleSessionCutOverReleaseRollsBackUncommitt
 	)
 }
 
+// loseSingleSessionCommitResponse makes COMMITs on the locked session fail as if their response was lost, after committing
+func loseSingleSessionCommitResponse(t *testing.T) {
+	original := singleSessionCommit
+	t.Cleanup(func() { singleSessionCommit = original })
+	singleSessionCommit = func(ctx context.Context, conn *gosql.Conn) error {
+		if err := original(ctx, conn); err != nil {
+			return err
+		}
+		return drivermysql.ErrInvalidConn
+	}
+}
+
+func (suite *ApplierTestSuite) testSingleSessionCutOverReplaysBatchWhenCommitResponseIsLost(panicOnWarnings bool) {
+	applier := suite.newSingleSessionCutOverApplier(panicOnWarnings)
+	defer applier.Teardown()
+	defer applier.SingleSessionCutOverRelease()
+
+	suite.Require().NoError(applier.SingleSessionCutOverLock())
+	failed := applier.SingleSessionCutOverDMLFailed()
+	loseSingleSessionCommitResponse(suite.T())
+	batch := []*binlog.BinlogDMLEvent{
+		singleSessionTestInsertEvent(2, 20),
+		singleSessionTestUpdateEvent(1, 10, 11),
+		singleSessionTestDeleteEvent(2, 20),
+		singleSessionTestInsertEvent(3, 30),
+	}
+	suite.Require().ErrorIs(suite.applyDMLWithin(applier, batch...), drivermysql.ErrInvalidConn)
+	suite.Require().Len(failed, 1)
+
+	// The batch was committed nonetheless
+	suite.Require().NoError(applier.SingleSessionCutOverRelease())
+	applied := []string{"1:11:ghost", "3:30:ghost"}
+	suite.Require().Equal(applied, suite.queryStrings("SELECT CONCAT_WS(':', id, item_id, extra) FROM "+getTestGhostTableName()+" ORDER BY id"))
+
+	// Replaying it through the pool ends in the same state
+	suite.Require().NoError(suite.applyDMLWithin(applier, batch...))
+	suite.Require().Equal(applied, suite.queryStrings("SELECT CONCAT_WS(':', id, item_id, extra) FROM "+getTestGhostTableName()+" ORDER BY id"))
+}
+
+func (suite *ApplierTestSuite) TestSingleSessionCutOverReplaysBatchWhenCommitResponseIsLost() {
+	suite.testSingleSessionCutOverReplaysBatchWhenCommitResponseIsLost(false)
+}
+
+func (suite *ApplierTestSuite) TestSingleSessionCutOverReplaysBatchWhenCommitResponseIsLostWithPanicOnWarnings() {
+	suite.testSingleSessionCutOverReplaysBatchWhenCommitResponseIsLost(true)
+}
+
 // loseSingleSessionRenameResponse makes the cut-over RENAME fail as if its response was lost, after calling rename
 func loseSingleSessionRenameResponse(t *testing.T, rename func(ctx context.Context, conn *gosql.Conn, query string) error) {
 	original := singleSessionRename
@@ -483,6 +549,113 @@ func (suite *ApplierTestSuite) TestSingleSessionCutOverReportsUnknownRenameOutco
 	suite.Require().ErrorIs(err, errSingleSessionRenameOutcomeUnknown)
 	_ = applier.SingleSessionCutOverRelease()
 	suite.requireNotLocked()
+}
+
+// includeGhostTrigger has the cut-over create a trigger on the ghost table, which adds 1 to inserted item_ids
+func (suite *ApplierTestSuite) includeGhostTrigger(applier *Applier) {
+	applier.migrationContext.IncludeTriggers = true
+	applier.migrationContext.TriggerSuffix = "_v2"
+	applier.migrationContext.Triggers = []mysql.Trigger{
+		{Name: "testing_bi", Timing: "BEFORE", Event: "INSERT", Statement: "SET NEW.item_id = NEW.item_id + 1"},
+	}
+}
+
+func (suite *ApplierTestSuite) triggerTables() []string {
+	return suite.queryStrings("SELECT event_object_table FROM information_schema.triggers WHERE trigger_schema = 'test' AND trigger_name = 'testing_bi_v2'")
+}
+
+func (suite *ApplierTestSuite) TestSingleSessionCutOverDropsGhostTriggersWhenRenameFails() {
+	ctx := context.Background()
+	applier := suite.newSingleSessionCutOverApplier(false)
+	defer applier.Teardown()
+	defer applier.SingleSessionCutOverRelease()
+	suite.includeGhostTrigger(applier)
+
+	suite.Require().NoError(applier.SingleSessionCutOverLock())
+	// Taking the old table name after the lock has MySQL reject the RENAME
+	_, err := suite.db.ExecContext(ctx, fmt.Sprintf("CREATE TABLE %s (id INT PRIMARY KEY)", getTestOldTableName()))
+	suite.Require().NoError(err)
+	err = suite.within("SingleSessionCutOverSwapTables", applier.SingleSessionCutOverSwapTables)
+	var mysqlErr *drivermysql.MySQLError
+	suite.Require().ErrorAs(err, &mysqlErr)
+	suite.Require().NotErrorIs(err, errSingleSessionGhostTriggersLeftBehind)
+
+	// The trigger was dropped before unlocking
+	suite.Require().Empty(suite.triggerTables())
+	suite.requireWriteBlocked()
+	suite.Require().NoError(applier.SingleSessionCutOverRelease())
+
+	// Replayed rows don't fire it, and the next attempt creates it again
+	suite.Require().NoError(suite.applyDMLWithin(applier, singleSessionTestInsertEvent(2, 20)))
+	suite.Require().Equal(
+		[]string{"1:10:ghost", "2:20:ghost"},
+		suite.queryStrings("SELECT CONCAT_WS(':', id, item_id, extra) FROM "+getTestGhostTableName()+" ORDER BY id"),
+	)
+	_, err = suite.db.ExecContext(ctx, "DROP TABLE "+getTestOldTableName())
+	suite.Require().NoError(err)
+	suite.Require().NoError(applier.SingleSessionCutOverLock())
+	suite.Require().NoError(suite.within("SingleSessionCutOverSwapTables", applier.SingleSessionCutOverSwapTables))
+	suite.Require().NoError(applier.SingleSessionCutOverRelease())
+	suite.Require().Equal([]string{testMysqlTableName}, suite.triggerTables())
+}
+
+func (suite *ApplierTestSuite) TestSingleSessionCutOverDropsGhostTriggersWhenLostRenameDidNotGoThrough() {
+	applier := suite.newSingleSessionCutOverApplier(false)
+	defer applier.Teardown()
+	defer applier.SingleSessionCutOverRelease()
+	suite.includeGhostTrigger(applier)
+	loseSingleSessionRenameResponse(suite.T(), func(context.Context, *gosql.Conn, string) error { return nil })
+
+	suite.Require().NoError(applier.SingleSessionCutOverLock())
+	err := suite.within("SingleSessionCutOverSwapTables", applier.SingleSessionCutOverSwapTables)
+	suite.Require().ErrorIs(err, drivermysql.ErrInvalidConn)
+	suite.Require().NotErrorIs(err, errSingleSessionGhostTriggersLeftBehind)
+	suite.Require().Empty(suite.triggerTables())
+
+	_ = applier.SingleSessionCutOverRelease()
+	suite.Require().NoError(suite.applyDMLWithin(applier, singleSessionTestInsertEvent(2, 20)))
+	suite.Require().Equal(
+		[]string{"1:10:ghost", "2:20:ghost"},
+		suite.queryStrings("SELECT CONCAT_WS(':', id, item_id, extra) FROM "+getTestGhostTableName()+" ORDER BY id"),
+	)
+}
+
+// rejectSingleSessionRenameOnDeadSession makes the cut-over RENAME fail with a MySQL error after ending its session
+func rejectSingleSessionRenameOnDeadSession(t *testing.T, db *gosql.DB) {
+	original := singleSessionRename
+	t.Cleanup(func() { singleSessionRename = original })
+	singleSessionRename = func(ctx context.Context, conn *gosql.Conn, query string) error {
+		var sessionId int64
+		if err := conn.QueryRowContext(ctx, "SELECT CONNECTION_ID()").Scan(&sessionId); err != nil {
+			return err
+		}
+		if _, err := db.ExecContext(ctx, fmt.Sprintf("KILL %d", sessionId)); err != nil {
+			return err
+		}
+		for {
+			var n int
+			if err := db.QueryRowContext(ctx, "SELECT COUNT(*) FROM information_schema.processlist WHERE id = ?", sessionId).Scan(&n); err != nil {
+				return err
+			}
+			if n == 0 {
+				return &drivermysql.MySQLError{Number: 1050, Message: "rejected by the test"}
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+}
+
+func (suite *ApplierTestSuite) TestSingleSessionCutOverReportsGhostTriggersLeftBehind() {
+	applier := suite.newSingleSessionCutOverApplier(false)
+	defer applier.Teardown()
+	defer applier.SingleSessionCutOverRelease()
+	suite.includeGhostTrigger(applier)
+	rejectSingleSessionRenameOnDeadSession(suite.T(), suite.db)
+
+	suite.Require().NoError(applier.SingleSessionCutOverLock())
+	err := suite.within("SingleSessionCutOverSwapTables", applier.SingleSessionCutOverSwapTables)
+	suite.Require().ErrorIs(err, errSingleSessionGhostTriggersLeftBehind)
+	suite.Require().Equal([]string{"_testing_gho"}, suite.triggerTables())
 }
 
 func (suite *ApplierTestSuite) TestSingleSessionCutOverLockFailsWhenOldTableExists() {
@@ -702,9 +875,20 @@ func (suite *MigratorTestSuite) TestMigrateWithSingleSessionAtomicCutOver() {
 	suite.Require().Equal(2, oldColumns)
 }
 
-func (suite *MigratorTestSuite) TestMigrateWithSingleSessionAtomicCutOverIncludeTriggers() {
+func (suite *MigratorTestSuite) testMigrateWithSingleSessionAtomicCutOverIncludeTriggers(rejectFirstRename bool) {
 	ctx := context.Background()
 	initialRows := suite.createSingleSessionTestTable()
+	renames := 0
+	if rejectFirstRename {
+		original := singleSessionRename
+		suite.T().Cleanup(func() { singleSessionRename = original })
+		singleSessionRename = func(ctx context.Context, conn *gosql.Conn, query string) error {
+			if renames++; renames == 1 {
+				return &drivermysql.MySQLError{Number: 1050, Message: "rejected by the test"}
+			}
+			return original(ctx, conn, query)
+		}
+	}
 	_, err := suite.db.ExecContext(ctx, "CREATE TABLE test.testing_audit (id INT)")
 	suite.Require().NoError(err)
 	suite.T().Cleanup(func() {
@@ -733,6 +917,18 @@ func (suite *MigratorTestSuite) TestMigrateWithSingleSessionAtomicCutOverInclude
 	suite.Require().NoError(suite.db.QueryRow("SELECT COUNT(*) FROM test.testing_audit").Scan(&audited))
 	suite.Require().Positive(writers.inserts)
 	suite.Require().Equal(writers.inserts, audited)
+	if rejectFirstRename {
+		suite.Require().Equal(2, renames)
+	}
+}
+
+func (suite *MigratorTestSuite) TestMigrateWithSingleSessionAtomicCutOverIncludeTriggers() {
+	suite.testMigrateWithSingleSessionAtomicCutOverIncludeTriggers(false)
+}
+
+// The triggers created for a rejected RENAME don't fire on the rows replayed before the next attempt
+func (suite *MigratorTestSuite) TestMigrateWithSingleSessionAtomicCutOverIncludeTriggersRetriesRejectedRename() {
+	suite.testMigrateWithSingleSessionAtomicCutOverIncludeTriggers(true)
 }
 
 func (suite *MigratorTestSuite) TestMigrateWithSingleSessionAtomicCutOverRetriesAfterSessionKilled() {
@@ -855,6 +1051,34 @@ func (suite *MigratorTestSuite) TestMigrateWithSingleSessionAtomicCutOverAbortsO
 	migrationContext.SetDefaultNumRetries(3)
 	err := NewMigrator(migrationContext, "0.0.0").Migrate()
 	suite.Require().ErrorIs(err, errSingleSessionRenameOutcomeUnknown)
+	suite.Require().Equal(1, renames)
+}
+
+func (suite *MigratorTestSuite) TestMigrateWithSingleSessionAtomicCutOverAbortsOnGhostTriggersLeftBehind() {
+	ctx := context.Background()
+	suite.createSingleSessionTestTable()
+	_, err := suite.db.ExecContext(ctx, "CREATE TRIGGER test.testing_bi BEFORE INSERT ON test.testing FOR EACH ROW SET NEW.v = NEW.v")
+	suite.Require().NoError(err)
+	rejectSingleSessionRenameOnDeadSession(suite.T(), suite.db)
+	renames := 0
+	rejectOnDeadSession := singleSessionRename
+	singleSessionRename = func(ctx context.Context, conn *gosql.Conn, query string) error {
+		renames++
+		return rejectOnDeadSession(ctx, conn, query)
+	}
+	suite.T().Cleanup(func() {
+		for _, table := range []string{"ghc", "ghm"} {
+			_, err := suite.db.ExecContext(ctx, fmt.Sprintf("DROP TABLE IF EXISTS `%s`.`_%s_%s`", testMysqlDatabase, testMysqlTableName, table))
+			suite.Assert().NoError(err)
+		}
+	})
+
+	migrationContext := suite.newSingleSessionTestMigrationContext("ADD COLUMN foobar VARCHAR(255)")
+	migrationContext.IncludeTriggers = true
+	migrationContext.TriggerSuffix = "_v2"
+	migrationContext.SetDefaultNumRetries(3)
+	err = NewMigrator(migrationContext, "0.0.0").Migrate()
+	suite.Require().ErrorIs(err, errSingleSessionGhostTriggersLeftBehind)
 	suite.Require().Equal(1, renames)
 }
 

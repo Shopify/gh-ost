@@ -1199,8 +1199,8 @@ func (mgtr *Migrator) singleSessionAtomicCutOver() (err error) {
 	lockDuration := time.Since(mgtr.migrationContext.LockTablesStartTime)
 
 	if swapErr != nil {
-		if errors.Is(swapErr, errSingleSessionRenameOutcomeUnknown) {
-			// Retrying would only hide this error behind the tables not being where they're expected
+		if errors.Is(swapErr, errSingleSessionRenameOutcomeUnknown) || errors.Is(swapErr, errSingleSessionGhostTriggersLeftBehind) {
+			// Retrying would only hide this error behind the tables or triggers not being where they're expected
 			mgtr.abort(swapErr)
 		}
 		return mgtr.migrationContext.Log.Errore(swapErr)

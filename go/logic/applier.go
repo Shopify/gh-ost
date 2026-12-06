@@ -39,11 +39,18 @@ const (
 )
 
 var (
-	errSingleSessionRenameOutcomeUnknown = errors.New("could not tell whether the cut-over RENAME went through")
+	errSingleSessionRenameOutcomeUnknown    = errors.New("could not tell whether the cut-over RENAME went through")
+	errSingleSessionGhostTriggersLeftBehind = errors.New("could not drop the triggers created on the ghost table")
 
 	// singleSessionRename runs the cut-over RENAME; tests replace it to lose the response
 	singleSessionRename = func(ctx context.Context, conn *gosql.Conn, query string) error {
 		_, err := conn.ExecContext(ctx, query)
+		return err
+	}
+
+	// singleSessionCommit commits on the locked session; tests replace it to lose the response
+	singleSessionCommit = func(ctx context.Context, conn *gosql.Conn) error {
+		_, err := conn.ExecContext(ctx, `commit /* gh-ost */`)
 		return err
 	}
 )
@@ -1866,16 +1873,21 @@ func (apl *Applier) SingleSessionCutOverSwapTables() error {
 		return fmt.Errorf("SingleSessionCutOverSwapTables: tables are not locked")
 	}
 	ctx := context.Background()
-	apl.stopDMLConnOverride()
+	onLockedSession := func(query string) error {
+		_, err := conn.ExecContext(ctx, query)
+		return err
+	}
+
+	// Hand DML back to the pool, but apply none until the ghost table's triggers are either
+	// on the original table or dropped again, so that they never fire on replayed rows
+	apl.dmlApplyMutex.Lock()
+	defer apl.dmlApplyMutex.Unlock()
+	apl.dmlConnOverride = nil
 
 	if apl.migrationContext.IncludeTriggers && len(apl.migrationContext.Triggers) > 0 {
 		// The ghost table is locked, so its triggers must be created from this session
-		err := apl.createTriggers(apl.migrationContext.GetGhostTableName(), func(query string) error {
-			_, err := conn.ExecContext(ctx, query)
-			return err
-		})
-		if err != nil {
-			return err
+		if err := apl.createTriggers(apl.migrationContext.GetGhostTableName(), onLockedSession); err != nil {
+			return apl.dropGhostTriggersAfter(err, onLockedSession)
 		}
 	}
 
@@ -1894,7 +1906,7 @@ func (apl *Applier) SingleSessionCutOverSwapTables() error {
 		// The RENAME is atomic: if MySQL rejected it, nothing was renamed
 		var mysqlErr *drivermysql.MySQLError
 		if errors.As(err, &mysqlErr) {
-			return err
+			return apl.dropGhostTriggersAfter(err, onLockedSession)
 		}
 		apl.migrationContext.Log.Warningf("Lost the response to the RENAME, checking whether it went through: %+v", err)
 		swapped, checkErr := apl.singleSessionCutOverSwapped()
@@ -1907,12 +1919,33 @@ func (apl *Applier) SingleSessionCutOverSwapTables() error {
 			)
 		}
 		if !swapped {
-			return fmt.Errorf("the RENAME didn't go through: %w", err)
+			// The locked session is gone, so drop them through the pool
+			return apl.dropGhostTriggersAfter(fmt.Errorf("the RENAME didn't go through: %w", err), func(query string) error {
+				_, err := apl.db.ExecContext(ctx, query)
+				return err
+			})
 		}
 		apl.migrationContext.Log.Infof("The RENAME went through")
 	}
 	apl.migrationContext.Log.Infof("Tables renamed")
 	return nil
+}
+
+// dropGhostTriggersAfter drops the triggers created on the ghost table once the swap failed with err,
+// so that they neither fire on replayed rows nor fail the next attempt's CREATE TRIGGER
+func (apl *Applier) dropGhostTriggersAfter(err error, exec func(query string) error) error {
+	if !apl.migrationContext.IncludeTriggers || len(apl.migrationContext.Triggers) == 0 {
+		return err
+	}
+	for _, trigger := range apl.migrationContext.Triggers {
+		triggerName := sql.EscapeName(apl.migrationContext.GetGhostTriggerName(trigger.Name))
+		query := fmt.Sprintf(`drop /* gh-ost */ trigger if exists %s.%s`, sql.EscapeName(apl.migrationContext.DatabaseName), triggerName)
+		if dropErr := exec(query); dropErr != nil {
+			return fmt.Errorf("%w: dropping %s: %w (cut-over error: %w)", errSingleSessionGhostTriggersLeftBehind, triggerName, dropErr, err)
+		}
+	}
+	apl.migrationContext.Log.Infof("Dropped the triggers created on %s", sql.EscapeName(apl.migrationContext.GetGhostTableName()))
+	return err
 }
 
 // singleSessionCutOverSwapped tells whether the RENAME went through, by which tables exist.
@@ -2172,8 +2205,7 @@ func (tx *lockedSessionTx) QueryContext(ctx context.Context, query string, args 
 }
 
 func (tx *lockedSessionTx) Commit() error {
-	_, err := tx.conn.ExecContext(context.Background(), `commit /* gh-ost */`)
-	return err
+	return singleSessionCommit(context.Background(), tx.conn)
 }
 
 func (tx *lockedSessionTx) Rollback() error {
