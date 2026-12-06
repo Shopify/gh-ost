@@ -125,10 +125,10 @@ func (suite *SingleSessionReplicaTestSuite) requireReplicationStopped() {
 	suite.Require().Equal([]string{"OFF", "OFF"}, []string{io, sql})
 }
 
-func (suite *SingleSessionReplicaTestSuite) countColumns(db *gosql.DB, table, column string) int {
+func (suite *SingleSessionReplicaTestSuite) countFoobarColumns(db *gosql.DB, table string) int {
 	var columns int
 	suite.Require().NoError(db.QueryRow(
-		"SELECT COUNT(*) FROM information_schema.columns WHERE table_schema = ? AND table_name = ? AND column_name = ?", testMysqlDatabase, table, column,
+		"SELECT COUNT(*) FROM information_schema.columns WHERE table_schema = ? AND table_name = ? AND column_name = 'foobar'", testMysqlDatabase, table,
 	).Scan(&columns))
 	return columns
 }
@@ -152,7 +152,7 @@ func (suite *SingleSessionReplicaTestSuite) requirePrimaryUntouched() {
 	}
 	suite.Require().NoError(rows.Err())
 	suite.Require().Equal([]string{testMysqlTableName}, tables)
-	suite.Require().Zero(suite.countColumns(suite.primary, testMysqlTableName, "foobar"))
+	suite.Require().Zero(suite.countFoobarColumns(suite.primary, testMysqlTableName))
 }
 
 func (suite *SingleSessionReplicaTestSuite) requireWritesSucceeded(w *singleSessionTestWriters) {
@@ -204,8 +204,8 @@ func (suite *SingleSessionReplicaTestSuite) newMigrationContext(alter string) (*
 // ghost table, and that replication is stopped
 func (suite *SingleSessionReplicaTestSuite) requireTestedOnReplica() {
 	suite.requireReplicationStopped()
-	suite.Require().Zero(suite.countColumns(suite.replica, testMysqlTableName, "foobar"))
-	suite.Require().Equal(1, suite.countColumns(suite.replica, "_testing_gho", "foobar"))
+	suite.Require().Zero(suite.countFoobarColumns(suite.replica, testMysqlTableName))
+	suite.Require().Equal(1, suite.countFoobarColumns(suite.replica, "_testing_gho"))
 	suite.Require().Equal(suite.queryRows(suite.replica, testMysqlTableName), suite.queryRows(suite.replica, "_testing_gho"))
 	suite.requirePrimaryUntouched()
 }
@@ -304,7 +304,7 @@ func (suite *SingleSessionReplicaTestSuite) TestMigrateOnReplicaAndRevert() {
 		suite.Require().Zero(hooks.stops.Load())
 	}
 	suite.requireReplicationRunning()
-	suite.Require().Equal(1, suite.countColumns(suite.replica, testMysqlTableName, "foobar"))
+	suite.Require().Equal(1, suite.countFoobarColumns(suite.replica, testMysqlTableName))
 
 	// Writes to the primary keep replicating into the migrated table, and the revert carries them back
 	{
@@ -318,7 +318,7 @@ func (suite *SingleSessionReplicaTestSuite) TestMigrateOnReplicaAndRevert() {
 		suite.Require().Zero(hooks.stops.Load())
 	}
 	suite.requireReplicationRunning()
-	suite.Require().Zero(suite.countColumns(suite.replica, testMysqlTableName, "foobar"))
+	suite.Require().Zero(suite.countFoobarColumns(suite.replica, testMysqlTableName))
 
 	suite.requireWritesSucceeded(writers)
 	suite.waitForReplica()

@@ -1899,7 +1899,7 @@ func (apl *Applier) SingleSessionCutOverSwapTables() error {
 		apl.migrationContext.Log.Warningf("Lost the response to the RENAME, checking whether it went through: %+v", err)
 		swapped, checkErr := apl.singleSessionCutOverSwapped()
 		if checkErr != nil {
-			return fmt.Errorf("%w; check which of %s and %s exist before running gh-ost again: %v (RENAME error: %v)",
+			return fmt.Errorf("%w; check which of %s and %s exist before running gh-ost again: %w (RENAME error: %w)",
 				errSingleSessionRenameOutcomeUnknown,
 				sql.EscapeName(apl.migrationContext.GetGhostTableName()),
 				sql.EscapeName(apl.migrationContext.GetOldTableName()),

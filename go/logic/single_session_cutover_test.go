@@ -168,14 +168,14 @@ func (suite *ApplierTestSuite) requireChangelogWritable(applier *Applier) {
 }
 
 // startBlockedClientInsert issues a client INSERT that blocks on the cut-over lock
-func (suite *ApplierTestSuite) startBlockedClientInsert(id, itemId int) <-chan error {
+func (suite *ApplierTestSuite) startBlockedClientInsert() <-chan error {
 	ctx := context.Background()
 	conn, err := suite.db.Conn(ctx)
 	suite.Require().NoError(err)
 	done := make(chan error, 1)
 	go func() {
 		defer conn.Close()
-		_, err := conn.ExecContext(ctx, fmt.Sprintf("INSERT /* blocked-client */ INTO %s (id, item_id) VALUES (%d, %d)", getTestTableName(), id, itemId))
+		_, err := conn.ExecContext(ctx, fmt.Sprintf("INSERT /* blocked-client */ INTO %s (id, item_id) VALUES (3, 30)", getTestTableName()))
 		done <- err
 	}()
 	suite.requireClientBlocked()
@@ -212,7 +212,7 @@ func (suite *ApplierTestSuite) testSingleSessionCutOverSwapsTables(panicOnWarnin
 	suite.requireMarkerBlocked()
 	// The changelog table isn't locked
 	suite.requireChangelogWritable(applier)
-	clientDone := suite.startBlockedClientInsert(3, 30)
+	clientDone := suite.startBlockedClientInsert()
 
 	// The marker and backlog go through the locked session
 	suite.Require().NoError(suite.writeMarkerWithin(applier, "AllEventsUpToLockProcessed:1"))
@@ -254,7 +254,7 @@ func (suite *ApplierTestSuite) TestSingleSessionCutOverReleaseWithoutSwapKeepsOr
 	defer applier.SingleSessionCutOverRelease()
 
 	suite.Require().NoError(applier.SingleSessionCutOverLock())
-	clientDone := suite.startBlockedClientInsert(3, 30)
+	clientDone := suite.startBlockedClientInsert()
 	suite.Require().NoError(suite.applyDMLWithin(applier, singleSessionTestInsertEvent(2, 20)))
 
 	// e.g. the backlog didn't drain within --cut-over-lock-timeout-seconds
@@ -428,7 +428,7 @@ func (suite *ApplierTestSuite) TestSingleSessionCutOverSwapsTablesWhenRenameResp
 	loseSingleSessionRenameResponse(suite.T(), runSingleSessionRename)
 
 	suite.Require().NoError(applier.SingleSessionCutOverLock())
-	clientDone := suite.startBlockedClientInsert(3, 30)
+	clientDone := suite.startBlockedClientInsert()
 	suite.Require().NoError(suite.within("SingleSessionCutOverSwapTables", applier.SingleSessionCutOverSwapTables))
 
 	// The session was killed to find out
@@ -451,7 +451,7 @@ func (suite *ApplierTestSuite) TestSingleSessionCutOverRetriesWhenLostRenameDidN
 	loseSingleSessionRenameResponse(suite.T(), func(context.Context, *gosql.Conn, string) error { return nil })
 
 	suite.Require().NoError(applier.SingleSessionCutOverLock())
-	clientDone := suite.startBlockedClientInsert(3, 30)
+	clientDone := suite.startBlockedClientInsert()
 	err := suite.within("SingleSessionCutOverSwapTables", applier.SingleSessionCutOverSwapTables)
 	suite.Require().ErrorIs(err, drivermysql.ErrInvalidConn)
 	suite.Require().NotErrorIs(err, errSingleSessionRenameOutcomeUnknown)
