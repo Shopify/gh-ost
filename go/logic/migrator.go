@@ -28,9 +28,6 @@ var (
 	ErrMigrationNotAllowedOnMaster    = errors.New("it seems like this migration attempt to run directly on master. Preferably it would be executed on a replica (this reduces load from the master). To proceed please provide --allow-on-master")
 	RetrySleepFn                      = time.Sleep
 	checkpointTimeout                 = 2 * time.Second
-
-	// writeFuncsIdle is called when the write loop waits for events; tests replace it to know it's idle
-	writeFuncsIdle = func() {}
 )
 
 type ChangelogState string
@@ -104,6 +101,8 @@ type Migrator struct {
 	//  excessive work happens at the end of the iteration as new copy-jobs arrive before realizing the copy is complete
 	copyRowsQueue    chan tableWriteFunc
 	applyEventsQueue chan *applyEventStruct
+	// onWriteFuncsIdle, if set, is called when the write loop waits for events; tests set it to know it's idle
+	onWriteFuncsIdle func()
 
 	finishedMigrating int64
 }
@@ -2134,7 +2133,9 @@ func (mgtr *Migrator) executeWriteFuncs() error {
 
 // waitAndApplyEventStruct applies the next event struct, if one arrives within a second
 func (mgtr *Migrator) waitAndApplyEventStruct() error {
-	writeFuncsIdle()
+	if mgtr.onWriteFuncsIdle != nil {
+		mgtr.onWriteFuncsIdle()
+	}
 	select {
 	case eventStruct := <-mgtr.applyEventsQueue:
 		return mgtr.onApplyEventStruct(eventStruct)

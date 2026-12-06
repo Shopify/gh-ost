@@ -859,9 +859,7 @@ func TestSingleSessionWriteFuncsApplyEventsWithoutSleeping(t *testing.T) {
 	migrator := NewMigrator(migrationContext, "0.0.0")
 	migrator.throttler = NewThrottler(migrationContext, nil, nil, "0.0.0")
 	idle := make(chan struct{}, 1)
-	original := writeFuncsIdle
-	t.Cleanup(func() { writeFuncsIdle = original })
-	writeFuncsIdle = func() {
+	migrator.onWriteFuncsIdle = func() {
 		select {
 		case idle <- struct{}{}:
 		default:
