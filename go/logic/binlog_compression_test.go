@@ -45,10 +45,12 @@ func TestBinlogTransactionCompressionIntegration(t *testing.T) {
 		_, err := conn.ExecContext(ctx, query)
 		require.NoError(t, err)
 	}
+	var version string
+	require.NoError(t, conn.QueryRowContext(ctx, "SELECT @@version").Scan(&version))
 	status := func() (*mysql.FileBinlogCoordinates, *mysql.GTIDBinlogCoordinates) {
 		var file, doDB, ignoreDB, gtid string
 		var pos int64
-		require.NoError(t, conn.QueryRowContext(ctx, "SHOW MASTER STATUS").Scan(&file, &pos, &doDB, &ignoreDB, &gtid))
+		require.NoError(t, conn.QueryRowContext(ctx, "SHOW "+mysql.ReplicaTermFor(version, "master status")).Scan(&file, &pos, &doDB, &ignoreDB, &gtid))
 		coords, err := mysql.NewGTIDBinlogCoordinates(mysql.MySQLFlavor, gtid)
 		require.NoError(t, err)
 		return mysql.NewFileBinlogCoordinates(file, pos), coords

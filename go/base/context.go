@@ -41,6 +41,7 @@ type CutOver int
 const (
 	CutOverAtomic CutOver = iota
 	CutOverTwoStep
+	CutOverSingleSessionAtomic
 )
 
 type ThrottleReasonHint string
@@ -417,6 +418,15 @@ func (mctx *MigrationContext) GetChangelogTableName() string {
 		return getSafeTableName(mctx.ForceTmpTableName, "ghc")
 	} else {
 		return getSafeTableName(mctx.OriginalTableName, "ghc")
+	}
+}
+
+// GetCutOverMarkerTableName generates the name of cut-over marker table, based on original table name
+func (mctx *MigrationContext) GetCutOverMarkerTableName() string {
+	if mctx.ForceTmpTableName != "" {
+		return getSafeTableName(mctx.ForceTmpTableName, "ghm")
+	} else {
+		return getSafeTableName(mctx.OriginalTableName, "ghm")
 	}
 }
 

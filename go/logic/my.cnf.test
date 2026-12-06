@@ -5,7 +5,6 @@ innodb_log_file_size = 64M
 innodb_flush_log_at_trx_commit = 2
 innodb_flush_method = O_DIRECT
 skip-name-resolve
-skip-ssl
 
 character-set-server = utf8mb4
 collation-server = utf8mb4_0900_ai_ci

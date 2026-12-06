@@ -19,3 +19,22 @@ Also note:
 Internals of the atomic cut-over are discussed in [Issue #82](https://github.com/github/gh-ost/issues/82).
 
 At this time the command-line argument `--cut-over` is supported, and defaults to the atomic cut-over algorithm described above. Also supported is `--cut-over=two-step`, which uses the FB non-atomic algorithm. We recommend using the default cut-over that has been battle tested in our production environments.
+
+### Single-session atomic cut-over (MySQL 8.0.13+)
+
+Since MySQL 8.0.13, a session may `RENAME` tables it holds under `LOCK TABLES ... WRITE`. This lifts the limitation above, and `--cut-over=single-session-atomic` uses it to swap the tables from a single session, without a sentry table or a second, blocked `RENAME` session:
+
+1. Lock the original and ghost tables, and a small marker table `gh-ost` creates for this purpose, `_original_ghm`: `LOCK TABLES original WRITE, ghost WRITE, _original_ghm WRITE`. Queries on the original table now block.
+2. Apply the remaining binlog backlog to the ghost table, through the session that holds the locks. That session also writes a marker row to `_original_ghm`. Once `gh-ost` reads the marker back from the binlog, it knows the backlog has been applied.
+3. Create the ghost triggers, if `--include-triggers` is set, and `RENAME TABLE original TO _original_del, ghost TO original`.
+4. `UNLOCK TABLES`. Blocked queries proceed on the newly migrated table.
+
+As with the atomic cut-over, pending connections either all see the old table or all see the new table, and the table never disappears. If anything fails before the `RENAME`, including the backlog not being applied within `--cut-over-lock-timeout-seconds`, `gh-ost` rolls back what the session left uncommitted and unlocks the tables without swapping them, and the original table is in place for the next cut-over attempt. If the `gh-ost` session dies while holding the locks, MySQL releases them, with the same outcome.
+
+If the response to the `RENAME` is lost, `gh-ost` ends the session and checks which tables exist. The `RENAME` is atomic, so either both tables were renamed or neither was, and `gh-ost` carries on accordingly. If it can't tell, it aborts rather than retrying, and you should check whether `_original_gho` or `_original_del` exists before running it again.
+
+Every step between locking and unlocking runs on that one session, so the cut-over needs no other connection while queries are blocked. The changelog table isn't locked, so `gh-ost`'s heartbeat, status and throttle writes carry on as usual.
+
+`gh-ost` creates `_original_ghm` on startup and drops it when the migration completes. Like the changelog table, it's left behind if `gh-ost` fails or is killed, and the next run replaces it.
+
+`gh-ost` checks the MySQL version on startup and refuses `--cut-over=single-session-atomic` on servers older than 8.0.13. MariaDB and servers whose version it can't parse, such as Aurora, are refused too.

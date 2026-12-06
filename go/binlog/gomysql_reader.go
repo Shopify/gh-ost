@@ -124,7 +124,11 @@ func (gmr *GoMySQLReader) isRelevantTable(databaseName, tableName string) bool {
 	if strings.EqualFold(tableName, gmr.migrationContext.OriginalTableName) {
 		return true
 	}
-	return strings.EqualFold(tableName, gmr.migrationContext.GetChangelogTableName())
+	if strings.EqualFold(tableName, gmr.migrationContext.GetChangelogTableName()) {
+		return true
+	}
+	return gmr.migrationContext.CutOverType == base.CutOverSingleSessionAtomic &&
+		strings.EqualFold(tableName, gmr.migrationContext.GetCutOverMarkerTableName())
 }
 
 func (gmr *GoMySQLReader) flushTransactionMetrics() {

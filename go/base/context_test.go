@@ -28,6 +28,7 @@ func TestGetTableNames(t *testing.T) {
 		require.Equal(t, "_some_table_del", context.GetOldTableName())
 		require.Equal(t, "_some_table_gho", context.GetGhostTableName())
 		require.Equal(t, "_some_table_ghc", context.GetChangelogTableName(), "_some_table_ghc")
+		require.Equal(t, "_some_table_ghm", context.GetCutOverMarkerTableName())
 	}
 	{
 		context := NewMigrationContext()
@@ -35,6 +36,7 @@ func TestGetTableNames(t *testing.T) {
 		require.Equal(t, "_a1234567890123456789012345678901234567890123456789012345678_del", context.GetOldTableName())
 		require.Equal(t, "_a1234567890123456789012345678901234567890123456789012345678_gho", context.GetGhostTableName())
 		require.Equal(t, "_a1234567890123456789012345678901234567890123456789012345678_ghc", context.GetChangelogTableName())
+		require.Equal(t, "_a1234567890123456789012345678901234567890123456789012345678_ghm", context.GetCutOverMarkerTableName())
 	}
 	{
 		context := NewMigrationContext()
@@ -58,6 +60,7 @@ func TestGetTableNames(t *testing.T) {
 		require.Equal(t, "_tmp_del", context.GetOldTableName())
 		require.Equal(t, "_tmp_gho", context.GetGhostTableName())
 		require.Equal(t, "_tmp_ghc", context.GetChangelogTableName())
+		require.Equal(t, "_tmp_ghm", context.GetCutOverMarkerTableName())
 	}
 }
 

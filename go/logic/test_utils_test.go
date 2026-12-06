@@ -13,12 +13,19 @@ import (
 )
 
 var (
-	testMysqlContainerImage = "mysql:8.0.42"
+	testMysqlContainerImage = getTestMysqlContainerImage()
 	testMysqlUser           = "root"
 	testMysqlPass           = "root-password"
 	testMysqlDatabase       = "test"
 	testMysqlTableName      = "testing"
 )
+
+func getTestMysqlContainerImage() string {
+	if image := os.Getenv("TEST_MYSQL_IMAGE"); image != "" {
+		return image
+	}
+	return "mysql:8.0.42"
+}
 
 func getTestTableName() string {
 	return fmt.Sprintf("`%s`.`%s`", testMysqlDatabase, testMysqlTableName)

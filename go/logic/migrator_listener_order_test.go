@@ -150,6 +150,7 @@ func (suite *MigratorTestSuite) testCheckpointListenerOrder(revert, useGTIDs boo
 	// a binlog parser or owns/closes the suite's DB connection.
 	statusReader := NewEventsStreamer(secondContext)
 	statusReader.db = suite.db
+	suite.Require().NoError(suite.db.QueryRow("SELECT @@version").Scan(&statusReader.dbVersion))
 	suite.Require().NoError(statusReader.readCurrentBinlogCoordinates())
 	backlogEnd := statusReader.initialBinlogCoordinates.Clone()
 
