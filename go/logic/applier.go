@@ -99,8 +99,13 @@ type AtomicCutOverConns struct {
 // Release restores the sessions before returning them to the pool. The lock and
 // RENAME goroutines must have finished their transactions first.
 func (c *AtomicCutOverConns) Release() {
-	// Not tied to the reservation's context, which has ended by now.
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	// The reservation context has ended by now.
+	c.release(context.Background())
+}
+
+func (c *AtomicCutOverConns) release(ctx context.Context) {
+	// Cleanup must still run after a reservation timeout or cancellation.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
 	defer cancel()
 	for _, restore := range c.restores {
 		restore(ctx)
@@ -1809,7 +1814,7 @@ func (apl *Applier) ReserveAtomicCutOverConns(ctx context.Context) (*AtomicCutOv
 	for attempt := 0; len(slots) > 0 && attempt < 2*count; attempt++ {
 		conn, err := apl.cutOverDB.Conn(ctx)
 		if err != nil {
-			conns.Release()
+			conns.release(ctx)
 			return nil, fmt.Errorf("failed to reserve cut-over connections: %w", err)
 		}
 		// Check for an expired session and protect it while the others are reserved.
@@ -1824,7 +1829,7 @@ func (apl *Applier) ReserveAtomicCutOverConns(ctx context.Context) (*AtomicCutOv
 		restore, err = apl.prepareCutOverPriority(ctx, conn, restore)
 		if err != nil {
 			_ = conn.Close()
-			conns.Release()
+			conns.release(ctx)
 			return nil, fmt.Errorf("failed to configure cut-over connection priority: %w", err)
 		}
 		*slots[0] = conn
@@ -1832,7 +1837,7 @@ func (apl *Applier) ReserveAtomicCutOverConns(ctx context.Context) (*AtomicCutOv
 		conns.restores = append(conns.restores, restore)
 	}
 	if len(slots) > 0 {
-		conns.Release()
+		conns.release(ctx)
 		return nil, fmt.Errorf("failed to reserve cut-over connections: %w", lastErr)
 	}
 	return conns, nil
