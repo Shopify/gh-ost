@@ -29,7 +29,7 @@ func TestSingleSessionForeignKeyValidation(t *testing.T) {
 			c.DiscardForeignKeys, c.SkipForeignKeyChecks = tc.discard, tc.skip
 			var steps []singleSessionStep
 			for _, table := range []string{"items", "_items_gho"} {
-				checkOutgoing := !(tc.discard && table == "items")
+				checkOutgoing := !tc.discard || table != "items"
 				count := int64(0)
 				if table == tc.table && (!tc.outgoing || checkOutgoing) {
 					count = 1

@@ -289,6 +289,7 @@ func (mgtr *Migrator) drainSingleSessionEvents(ctx context.Context, challenge st
 				mgtr.lastLockProcessed = event.lockProcessed
 				continue
 			}
+			//nolint:contextcheck // applyDML carries ctx; non-DML writeFunc callbacks use MigrationContext's parent context.
 			if err := mgtr.onApplyEventStructWithApplier(event, applyDML); err != nil {
 				return err
 			}

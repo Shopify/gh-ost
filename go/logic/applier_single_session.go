@@ -54,6 +54,7 @@ func (apl *Applier) ReserveSingleSessionCutOver(ctx context.Context) (_ *singleS
 	db.SetMaxOpenConns(1)
 	db.SetMaxIdleConns(0)
 	owner := &singleSessionCutOver{applier: apl, db: db}
+	//nolint:contextcheck // Close intentionally uses an independent bounded cleanup context so teardown runs even if ctx is canceled.
 	defer func() {
 		if err != nil {
 			err = errors.Join(err, owner.Close())
