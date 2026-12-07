@@ -139,17 +139,22 @@ const (
 	CutOverPhaseOriginalTableLock = "original_table_lock"
 	CutOverPhaseMagicRename       = "magic_rename"
 	CutOverPhaseUnlock            = "unlock"
+)
 
-	// Outcomes of handing the atomic cut-over lock over to the RENAME session.
+// RenameHandoffOutcome is the outcome of handing the atomic cut-over lock over to the RENAME
+// session.
+type RenameHandoffOutcome string
 
+const (
 	// RenameHandoffConfirmed: the RENAME was seen waiting on the original table.
-	RenameHandoffConfirmed = "confirmed"
+	RenameHandoffConfirmed RenameHandoffOutcome = "confirmed"
 	// RenameHandoffRenameReturned: the RENAME had already returned, e.g. on lock wait timeout.
-	RenameHandoffRenameReturned = "rename_returned"
+	RenameHandoffRenameReturned RenameHandoffOutcome = "rename_returned"
 	// RenameHandoffRenameKilled: the RENAME was not confirmed in time and was killed.
-	RenameHandoffRenameKilled = "rename_killed"
-	// RenameHandoffKillTimedOut: the killed RENAME did not return in time; the lock was released anyway.
-	RenameHandoffKillTimedOut = "kill_timed_out"
+	RenameHandoffRenameKilled RenameHandoffOutcome = "rename_killed"
+	// RenameHandoffKillTimedOut: the RENAME could not be confirmed gone in time; the lock was
+	// released anyway, and the migration stops.
+	RenameHandoffKillTimedOut RenameHandoffOutcome = "kill_timed_out"
 )
 
 // RecordCutOverPhase emits gh_ost.cut_over.phase_duration_milliseconds.
@@ -179,11 +184,11 @@ func RecordCutOverTotal(emit Emitter, duration time.Duration, err error) {
 // RecordCutOverRenameHandoff emits gh_ost.cut_over.rename_handoffs_total and
 // gh_ost.cut_over.rename_handoff_duration_milliseconds, both tagged by outcome. The duration
 // is time spent with the original table locked while waiting for the RENAME.
-func RecordCutOverRenameHandoff(emit Emitter, outcome string, duration time.Duration) {
+func RecordCutOverRenameHandoff(emit Emitter, outcome RenameHandoffOutcome, duration time.Duration) {
 	if emit == nil || outcome == "" || duration < 0 {
 		return
 	}
-	tag := "outcome:" + outcome
+	tag := "outcome:" + string(outcome)
 	emit.Histogram("cut_over.rename_handoff_duration_milliseconds", float64(duration.Milliseconds()), tag)
 	emit.Count("cut_over.rename_handoffs_total", 1, tag)
 }

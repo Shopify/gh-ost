@@ -1358,7 +1358,7 @@ func (suite *MigratorTestSuite) TestCutOverLossDataCaseLockGhostBeforeRename() {
 // goroutines.
 type handoffOutcomeSpy struct {
 	mu       sync.Mutex
-	outcomes []string
+	outcomes []metrics.RenameHandoffOutcome
 }
 
 func (s *handoffOutcomeSpy) Gauge(_ string, _ float64, _ ...string)     {}
@@ -1370,13 +1370,13 @@ func (s *handoffOutcomeSpy) Count(name string, _ int64, tags ...string) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.outcomes = append(s.outcomes, strings.TrimPrefix(tags[0], "outcome:"))
+	s.outcomes = append(s.outcomes, metrics.RenameHandoffOutcome(strings.TrimPrefix(tags[0], "outcome:")))
 }
 
-func (s *handoffOutcomeSpy) Outcomes() []string {
+func (s *handoffOutcomeSpy) Outcomes() []metrics.RenameHandoffOutcome {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return append([]string(nil), s.outcomes...)
+	return append([]metrics.RenameHandoffOutcome(nil), s.outcomes...)
 }
 
 // A cut-over attempt whose RENAME cannot reach the original table, here because a session
@@ -1439,6 +1439,141 @@ func (suite *MigratorTestSuite) TestCutOverRetriesAfterRenameIsKilled() {
 	}
 	outcomes := spy.Outcomes()
 	suite.Require().Equal(metrics.RenameHandoffConfirmed, outcomes[len(outcomes)-1], "outcomes: %v", outcomes)
+
+	var tableName, createTableSQL string
+	suite.Require().NoError(suite.db.QueryRow("SHOW CREATE TABLE "+getTestTableName()).Scan(&tableName, &createTableSQL))
+	suite.Require().Contains(createTableSQL, "foobar")
+	var count int
+	suite.Require().NoError(suite.db.QueryRow("SELECT COUNT(*) FROM " + getTestTableName()).Scan(&count))
+	suite.Require().Equal(1, count)
+}
+
+// When a cut-over attempt releases the lock without confirming that the RENAME was stopped,
+// the migration stops with ErrCutOverRenameNotStopped rather than trying again: the RENAME
+// may still swap the tables. Here the KILL gets no answer, and the RENAME waits on a session
+// reading the ghost table. Since the RENAME times out on the ghost table shortly after the
+// handoff's deadline, an attempt may find it gone instead and be retried; the migration must
+// stop after the first attempt that cannot confirm it.
+func (suite *MigratorTestSuite) TestCutOverStopsWhenRenameCannotBeConfirmedStopped() {
+	ctx := context.Background()
+	defer func(old time.Duration) { killedRenameGracePeriod = old }(killedRenameGracePeriod)
+	killedRenameGracePeriod = 100 * time.Millisecond
+	defer func(old func(context.Context, *gosql.Conn, string) error) { execKill = old }(execKill)
+	execKill = func(ctx context.Context, _ *gosql.Conn, _ string) error {
+		<-ctx.Done()
+		return ctx.Err()
+	}
+
+	_, err := suite.db.ExecContext(ctx, fmt.Sprintf("CREATE TABLE %s (id INT PRIMARY KEY, name VARCHAR(64))", getTestTableName()))
+	suite.Require().NoError(err)
+	_, err = suite.db.ExecContext(ctx, fmt.Sprintf("INSERT INTO %s VALUES (1, 'a')", getTestTableName()))
+	suite.Require().NoError(err)
+
+	connectionConfig, err := getTestConnectionConfig(ctx, suite.mysqlContainer)
+	suite.Require().NoError(err)
+	postponeFlagFile := filepath.Join(suite.T().TempDir(), "postpone.flag")
+	spy := &handoffOutcomeSpy{}
+
+	migrationContext := newTestMigrationContext()
+	migrationContext.ApplierConnectionConfig = connectionConfig
+	migrationContext.InspectorConnectionConfig = connectionConfig
+	migrationContext.SetConnectionConfig("innodb")
+	migrationContext.AllowSetupMetadataLockInstruments = true
+	migrationContext.AlterStatementOptions = "ADD COLUMN foobar varchar(255)"
+	migrationContext.CutOverLockTimeoutSeconds = 1
+	migrationContext.PostponeCutOverFlagFile = postponeFlagFile
+	migrationContext.Metrics = spy
+
+	done := make(chan error, 1)
+	go func() {
+		done <- NewMigrator(migrationContext, "0.0.0").Migrate()
+	}()
+
+	// Wait until the migration is ready to cut over, then read the ghost table until the
+	// migration ends.
+	suite.Require().Eventually(func() bool {
+		var tableName string
+		return base.FileExists(postponeFlagFile) &&
+			suite.db.QueryRowContext(ctx, "SHOW TABLES IN test LIKE '_testing_gho'").Scan(&tableName) == nil
+	}, 30*time.Second, 50*time.Millisecond, "migration never got ready to cut over")
+	reader, err := suite.db.Conn(ctx)
+	suite.Require().NoError(err)
+	defer reader.Close()
+	readerTx, err := reader.BeginTx(ctx, nil)
+	suite.Require().NoError(err)
+	defer func() { _ = readerTx.Rollback() }()
+	_, err = readerTx.ExecContext(ctx, "SELECT * FROM "+getTestGhostTableName())
+	suite.Require().NoError(err)
+
+	suite.Require().NoError(os.Remove(postponeFlagFile))
+	select {
+	case err := <-done:
+		suite.Require().ErrorIs(err, ErrCutOverRenameNotStopped)
+	case <-time.After(60 * time.Second):
+		suite.FailNow("migration did not stop")
+	}
+	// The first attempt that could not confirm the RENAME stopped was the last one.
+	outcomes := spy.Outcomes()
+	suite.Require().NotEmpty(outcomes)
+	suite.Require().Equal(len(outcomes)-1, slices.Index(outcomes, metrics.RenameHandoffKillTimedOut), "outcomes: %v", outcomes)
+	suite.Require().ErrorIs(migrationContext.GetAbortError(), ErrCutOverRenameNotStopped)
+}
+
+// newMigrationWithoutThreadsAccess creates the test table, with one row, and returns a
+// migration context that connects as a user for which the metadata lock instrument shows as
+// enabled, but which cannot read performance_schema.threads, and so cannot run the atomic
+// cut-over's metadata lock check.
+func (suite *MigratorTestSuite) newMigrationWithoutThreadsAccess() *base.MigrationContext {
+	ctx := context.Background()
+	_, err := suite.db.ExecContext(ctx, fmt.Sprintf("CREATE TABLE %s (id INT PRIMARY KEY, name VARCHAR(64))", getTestTableName()))
+	suite.Require().NoError(err)
+	_, err = suite.db.ExecContext(ctx, fmt.Sprintf("INSERT INTO %s VALUES (1, 'a')", getTestTableName()))
+	suite.Require().NoError(err)
+
+	const user, password = "ghost-no-threads", "pw"
+	createTestUser(suite.T(), suite.db, user, password,
+		"REPLICATION CLIENT, REPLICATION SLAVE ON *.*",
+		"SELECT ON performance_schema.setup_instruments",
+		"SELECT ON performance_schema.metadata_locks")
+	// The migrator derives the applier's connection from the inspector's.
+	connectionConfig, err := getTestConnectionConfig(ctx, suite.mysqlContainer)
+	suite.Require().NoError(err)
+	connectionConfig.User = user
+	connectionConfig.Password = password
+
+	migrationContext := newTestMigrationContext()
+	migrationContext.ApplierConnectionConfig = connectionConfig
+	migrationContext.InspectorConnectionConfig = connectionConfig
+	migrationContext.SetConnectionConfig("innodb")
+	migrationContext.AlterStatementOptions = "ADD COLUMN foobar varchar(255)"
+	return migrationContext
+}
+
+// An atomic cut-over by an account that cannot run its metadata lock check would fail at
+// every attempt. The migration must bail out before copying rows instead.
+func (suite *MigratorTestSuite) TestMigrateBailsOutWhenMetadataLockCheckCannotRun() {
+	migrationContext := suite.newMigrationWithoutThreadsAccess()
+	// Were the check missing, every cut-over attempt would fail: give up soon.
+	migrationContext.SetDefaultNumRetries(2)
+
+	err := NewMigrator(migrationContext, "0.0.0").Migrate()
+	suite.Require().ErrorContains(err, "the metadata lock check cannot run")
+	suite.Require().True(isAccessDeniedError(err), "%v", err)
+
+	// No row was copied.
+	var count int
+	suite.Require().NoError(suite.db.QueryRow("SELECT COUNT(*) FROM " + getTestGhostTableName()).Scan(&count))
+	suite.Require().Zero(count)
+}
+
+// The two-step cut-over runs no metadata lock check, so it does not need the privileges for
+// it.
+func (suite *MigratorTestSuite) TestMigrateTwoStepDoesNotNeedMetadataLockAccess() {
+	migrationContext := suite.newMigrationWithoutThreadsAccess()
+	migrationContext.CutOverType = base.CutOverTwoStep
+	migrationContext.SetDefaultNumRetries(2)
+
+	suite.Require().NoError(NewMigrator(migrationContext, "0.0.0").Migrate())
 
 	var tableName, createTableSQL string
 	suite.Require().NoError(suite.db.QueryRow("SHOW CREATE TABLE "+getTestTableName()).Scan(&tableName, &createTableSQL))

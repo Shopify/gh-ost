@@ -1071,14 +1071,15 @@ func (mgtr *Migrator) cutOverTwoStep() (err error) {
 // metadata lock, as expected behind the cut-over lock. It also returns nil once the RENAME
 // has returned, as it then failed: there is no point in waiting for it, and the lock session
 // makes sure it cannot still run on the server before releasing the lock. It gives up at
-// deadline.
+// deadline, or as soon as checking fails in a way that repeating cannot fix (see
+// isRetryableCheckError). It checks on checks.
 //
 // The table is locked meanwhile, so it checks again soon after a miss. An indexed lookup in
 // performance_schema.threads is cheap, so the pause starts at a few milliseconds. A check that
 // reads through every connection is not: information_schema.processlist, or threads without
 // an index, as on MySQL 5.7. The pause then depends on how long the check took (see
 // processListScanPause).
-func (mgtr *Migrator) waitForRenameToBlock(rename *atomicCutOverRename, sessionId int64, deadline time.Time) error {
+func (mgtr *Migrator) waitForRenameToBlock(checks rowQuerier, rename *atomicCutOverRename, sessionId int64, deadline time.Time) error {
 	ctx := mgtr.migrationContext.GetContext()
 	pollInterval := renameMetadataLockMinPollInterval
 	var lastErr error
@@ -1088,12 +1089,16 @@ func (mgtr *Migrator) waitForRenameToBlock(rename *atomicCutOverRename, sessionI
 		}
 		timeout := mgtr.applier.expectProcessTimeout(time.Until(deadline))
 		checkStartTime := time.Now()
-		if lastErr = mgtr.applier.ExpectProcess(ctx, sessionId, "metadata lock", "rename", timeout); lastErr == nil {
+		if lastErr = mgtr.applier.ExpectProcess(ctx, checks, sessionId, "metadata lock", "rename", timeout); lastErr == nil {
 			return nil
 		}
 		checkDuration := time.Since(checkStartTime)
 		if err := mgtr.checkAbort(); err != nil {
 			return err
+		}
+		if !isRetryableCheckError(lastErr) {
+			// Abort right away rather than wait out the deadline with the table locked.
+			return fmt.Errorf("checking for rename session %d failed: %w", sessionId, lastErr)
 		}
 		untilDeadline := time.Until(deadline)
 		if untilDeadline <= 0 {
@@ -1103,7 +1108,7 @@ func (mgtr *Migrator) waitForRenameToBlock(rename *atomicCutOverRename, sessionI
 		if mgtr.applier.processListLookupIndexed() {
 			pollInterval = min(2*pollInterval, renameMetadataLockMaxPollInterval)
 		} else {
-			wait = processListScanPause(checkDuration)
+			wait = processListScanPause(checkDuration, untilDeadline)
 		}
 		pause := time.NewTimer(min(wait, untilDeadline))
 		select {
@@ -1117,6 +1122,17 @@ func (mgtr *Migrator) waitForRenameToBlock(rename *atomicCutOverRename, sessionI
 
 // atomicCutOver
 func (mgtr *Migrator) atomicCutOver() (err error) {
+	// Reserve this attempt's connections before locking anything, so that nothing has to log
+	// in while the table is locked. If the server is too busy to hand them out, the attempt
+	// fails without having locked the table.
+	conns, err := mgtr.applier.ReserveAtomicCutOverConns(mgtr.migrationContext.GetContext())
+	if err != nil {
+		return mgtr.migrationContext.Log.Errore(err)
+	}
+	// Deferred first, so it runs last: releasing waits for the lock and RENAME sessions to end,
+	// so the handoff deferred below must have been sent by then.
+	defer conns.Release()
+
 	atomic.StoreInt64(&mgtr.migrationContext.InCutOverCriticalSectionFlag, 1)
 	defer atomic.StoreInt64(&mgtr.migrationContext.InCutOverCriticalSectionFlag, 0)
 
@@ -1125,6 +1141,8 @@ func (mgtr *Migrator) atomicCutOver() (err error) {
 	okToUnlockTable := make(chan *AtomicCutOverRenameHandoff, 4)
 	// Closed when the lock session and RENAME goroutines exit; set once they are started.
 	var lockSessionExited, renameExited chan struct{}
+	// What the lock session returned; set before lockSessionExited is closed.
+	var lockSessionErr error
 	defer func() {
 		okToUnlockTable <- &AtomicCutOverRenameHandoff{Abort: true}
 		// Let this attempt finish before another one can start: the lock session releases the
@@ -1132,6 +1150,13 @@ func (mgtr *Migrator) atomicCutOver() (err error) {
 		// its connection after that.
 		if lockSessionExited != nil {
 			<-lockSessionExited
+		}
+		if errors.Is(lockSessionErr, ErrCutOverRenameNotStopped) {
+			// The lock was released while the RENAME could still run, so writes may be missing
+			// from the new table: neither a success nor another attempt can be trusted. Abort
+			// right away, so that the retrier stops before another attempt.
+			mgtr.abort(lockSessionErr)
+			err = lockSessionErr
 		}
 		if renameExited != nil {
 			<-renameExited
@@ -1148,8 +1173,9 @@ func (mgtr *Migrator) atomicCutOver() (err error) {
 	lockSessionExited = make(chan struct{})
 	go func() {
 		defer close(lockSessionExited)
-		if err := mgtr.applier.AtomicCutOverMagicLock(lockOriginalSessionIdChan, tableLocked, okToUnlockTable, tableUnlocked, rename); err != nil {
-			mgtr.migrationContext.Log.Errore(err)
+		lockSessionErr = mgtr.applier.AtomicCutOverMagicLock(lockOriginalSessionIdChan, tableLocked, okToUnlockTable, tableUnlocked, rename, conns)
+		if lockSessionErr != nil {
+			mgtr.migrationContext.Log.Errore(lockSessionErr)
 		}
 	}()
 	if err := <-tableLocked; err != nil {
@@ -1183,7 +1209,7 @@ func (mgtr *Migrator) atomicCutOver() (err error) {
 	go func() {
 		defer close(renameExited)
 		// Only returns once the lock session is done; see rename.Returned() for the RENAME itself.
-		_ = mgtr.applier.AtomicCutoverRename(renameSessionIdChan, tablesRenamed, rename)
+		_ = mgtr.applier.AtomicCutoverRename(renameSessionIdChan, tablesRenamed, rename, conns.Rename)
 	}()
 	go func() {
 		<-rename.Returned()
@@ -1198,7 +1224,7 @@ func (mgtr *Migrator) atomicCutOver() (err error) {
 	// The earliest moment the RENAME can time out on the magic table: it sets its
 	// lock_wait_timeout after phaseStartTime.
 	renameDeadline := phaseStartTime.Add(time.Duration(mgtr.migrationContext.CutOverLockTimeoutSeconds) * time.Second)
-	if err := mgtr.waitForRenameToBlock(rename, renameSessionId, renameDeadline); err != nil {
+	if err := mgtr.waitForRenameToBlock(conns.Checks, rename, renameSessionId, renameDeadline); err != nil {
 		metrics.RecordCutOverPhase(mgtr.migrationContext.Metrics, metrics.CutOverPhaseMagicRename, time.Since(phaseStartTime), err)
 		// Abort! Release the lock
 		okToUnlockTable <- &AtomicCutOverRenameHandoff{Abort: true}
@@ -1207,7 +1233,7 @@ func (mgtr *Migrator) atomicCutOver() (err error) {
 	if !rename.hasReturned() {
 		mgtr.migrationContext.Log.Infof("Found atomic RENAME to be blocking, as expected. Double checking the lock is still in place (though I don't strictly have to)")
 	}
-	if err := mgtr.applier.ExpectUsedLock(lockOriginalSessionId); err != nil {
+	if err := mgtr.applier.ExpectUsedLock(mgtr.migrationContext.GetContext(), conns.Checks, lockOriginalSessionId, renameMetadataLockQueryTimeout); err != nil {
 		metrics.RecordCutOverPhase(mgtr.migrationContext.Metrics, metrics.CutOverPhaseMagicRename, time.Since(phaseStartTime), err)
 		// Abort operation. Just make sure to drop the magic table.
 		return mgtr.migrationContext.Log.Errore(err)
@@ -1743,6 +1769,13 @@ func (mgtr *Migrator) initiateApplier() error {
 			return mgtr.migrationContext.Log.Errorf("bailing out because metadata lock instrument not enabled. Use --skip-metadata-lock-check if you wish to proceed without. See https://github.com/github/gh-ost/pull/1536 for details")
 		}
 		mgtr.migrationContext.Log.Warning("proceeding without metadata lock check. There is a small chance of data loss if another session accesses the ghost table during cut-over. See https://github.com/github/gh-ost/pull/1536 for details")
+	} else if !mgtr.migrationContext.SkipMetadataLockCheck && mgtr.migrationContext.CutOverType == base.CutOverAtomic {
+		// The instrument may be on while this account cannot run the check: find out now, rather
+		// than at every cut-over attempt, with the original table locked. Only the atomic
+		// cut-over runs it.
+		if err := mgtr.applier.CheckMetadataLockAccess(); err != nil {
+			return mgtr.migrationContext.Log.Errore(fmt.Errorf("bailing out because the metadata lock check cannot run: %w. It needs SELECT on performance_schema.metadata_locks and performance_schema.threads. Use --skip-metadata-lock-check if you wish to proceed without. See https://github.com/github/gh-ost/pull/1536 for details", err))
+		}
 	}
 	mgtr.applier.DetectProcessListSource()
 
