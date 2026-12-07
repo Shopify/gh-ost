@@ -1520,6 +1520,93 @@ func (suite *ApplierTestSuite) TestReserveAtomicCutOverConns() {
 	}
 }
 
+// newCutOverTestApplier creates the original and ghost tables and an applier for them, ready
+// to cut over, without locking anything.
+func (suite *ApplierTestSuite) newCutOverTestApplier() *Applier {
+	ctx := context.Background()
+	_, err := suite.db.ExecContext(ctx, fmt.Sprintf("CREATE TABLE %s (id INT PRIMARY KEY)", getTestTableName()))
+	suite.Require().NoError(err)
+	_, err = suite.db.ExecContext(ctx, fmt.Sprintf("CREATE TABLE %s (id INT PRIMARY KEY, foobar INT)", getTestGhostTableName()))
+	suite.Require().NoError(err)
+	connectionConfig, err := getTestConnectionConfig(ctx, suite.mysqlContainer)
+	suite.Require().NoError(err)
+	migrationContext := newTestMigrationContext()
+	migrationContext.ApplierConnectionConfig = connectionConfig
+	migrationContext.SetConnectionConfig("innodb")
+	migrationContext.TableEngine = "InnoDB"
+	applier := NewApplier(migrationContext)
+	suite.T().Cleanup(applier.Teardown)
+	suite.Require().NoError(applier.InitDBConnections())
+	return applier
+}
+
+// withServerWaitTimeout makes new sessions inherit the given idle timeout until the returned
+// function restores the previous one.
+func (suite *ApplierTestSuite) withServerWaitTimeout(seconds int64) (restore func()) {
+	ctx := context.Background()
+	var previous int64
+	suite.Require().NoError(suite.db.QueryRowContext(ctx, "SELECT @@GLOBAL.wait_timeout").Scan(&previous))
+	_, err := suite.db.ExecContext(ctx, fmt.Sprintf("SET GLOBAL wait_timeout = %d", seconds))
+	suite.Require().NoError(err)
+	return func() {
+		_, err := suite.db.ExecContext(ctx, fmt.Sprintf("SET GLOBAL wait_timeout = %d", previous))
+		suite.Require().NoError(err)
+	}
+}
+
+// Every reserved session, the lock session included, is kept alive from the moment it is
+// reserved: it waits, idle, while the others are reserved and until it is used.
+func (suite *ApplierTestSuite) TestReserveAtomicCutOverConnsProtectsEverySession() {
+	ctx := context.Background()
+	applier := suite.newCutOverTestApplier()
+	defer suite.withServerWaitTimeout(1)()
+
+	conns, err := applier.ReserveAtomicCutOverConns(ctx)
+	suite.Require().NoError(err)
+	defer conns.Release()
+	for name, conn := range map[string]*gosql.Conn{"lock": conns.Lock, "rename": conns.Rename, "checks": conns.Checks} {
+		var waitTimeout int64
+		suite.Require().NoError(conn.QueryRowContext(ctx, "SELECT @@SESSION.wait_timeout").Scan(&waitTimeout), name)
+		suite.Require().Equal(applier.reservedSessionIdleTimeoutSeconds(), waitTimeout, name)
+	}
+}
+
+// The reserved RENAME and check sessions are checked right before the table is locked: one
+// lost while the lock session prepared fails the attempt before source writes are blocked,
+// rather than when the RENAME or the checks first use it.
+func (suite *ApplierTestSuite) TestAtomicCutOverChecksReservedSessionsBeforeLocking() {
+	ctx := context.Background()
+	applier := suite.newCutOverTestApplier()
+	conns, err := applier.ReserveAtomicCutOverConns(ctx)
+	suite.Require().NoError(err)
+	defer conns.Release()
+
+	// The server drops the reserved check session.
+	var checksSessionId int64
+	suite.Require().NoError(conns.Checks.QueryRowContext(ctx, "SELECT CONNECTION_ID()").Scan(&checksSessionId))
+	_, err = suite.db.ExecContext(ctx, fmt.Sprintf("KILL %d", checksSessionId))
+	suite.Require().NoError(err)
+
+	okToUnlockTable := make(chan *AtomicCutOverRenameHandoff, 4)
+	tableLocked := make(chan error, 2)
+	tableUnlocked := make(chan error, 2)
+	lockSessionExited := make(chan struct{})
+	go func() {
+		defer close(lockSessionExited)
+		_ = applier.AtomicCutOverMagicLock(make(chan int64, 2), tableLocked, okToUnlockTable, tableUnlocked, newAtomicCutOverRename(), conns)
+	}()
+	lockErr := <-tableLocked
+	okToUnlockTable <- &AtomicCutOverRenameHandoff{Abort: true}
+	<-lockSessionExited
+	suite.Require().ErrorContains(lockErr, "reserved cut-over connection was lost")
+
+	// The table was never locked.
+	writeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	_, err = suite.db.ExecContext(writeCtx, fmt.Sprintf("INSERT INTO %s (id) VALUES (1)", getTestTableName()))
+	suite.Require().NoError(err)
+}
+
 // keepIdleSessionAlive raises a session's idle timeout when it is shorter than needed, and
 // restores it; it leaves a longer one alone.
 func (suite *ApplierTestSuite) TestKeepIdleSessionAlive() {

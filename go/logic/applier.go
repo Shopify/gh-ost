@@ -109,10 +109,25 @@ func (c *AtomicCutOverConns) Release() {
 	}
 }
 
+// Refresh checks that the reserved RENAME and check sessions are still alive, right before the
+// table is locked. They have waited, idle, since they were reserved, possibly through a slow
+// creation of the magic table and login of the kill connection. Checking them also restarts
+// their idle timers, so that from then on their idle timeout only has to cover the lock
+// phase (see reservedSessionIdleTimeoutSeconds).
+func (c *AtomicCutOverConns) Refresh(ctx context.Context) error {
+	for _, conn := range []*gosql.Conn{c.Rename, c.Checks} {
+		if err := conn.PingContext(ctx); err != nil {
+			return fmt.Errorf("a reserved cut-over connection was lost before locking the table: %w", err)
+		}
+	}
+	return nil
+}
+
 // reservedSessionIdleTimeoutSeconds is how long the server must keep a reserved cut-over
-// session while it waits, idle, from before the table is locked until its last use: for the
-// kill connection, through LOCK TABLES (up to twice the lock timeout), the binlog drain, the
-// wait for the RENAME and the handoff (up to the lock timeout each), with room to spare.
+// session while it waits, idle, from right before the table is locked (see Refresh) until its
+// last use: for the kill connection, through LOCK TABLES (up to twice the lock timeout), the
+// binlog drain, the wait for the RENAME and the handoff (up to the lock timeout each), with
+// room to spare.
 func (apl *Applier) reservedSessionIdleTimeoutSeconds() int64 {
 	return 10 * apl.migrationContext.CutOverLockTimeoutSeconds
 }
@@ -1728,10 +1743,10 @@ func (apl *Applier) GetSessionLockName(sessionId int64) string {
 
 // ReserveAtomicCutOverConns reserves the connections for an atomic cut-over attempt; see
 // AtomicCutOverConns. Call it before locking anything: if the server is too busy to hand out
-// connections, the attempt then fails without having locked the table. The RENAME and check
-// sessions wait, idle, until well after the table is locked, so their idle timeout is raised
-// to cover that wait (see keepIdleSessionAlive); the lock session is used right away, and sets
-// its own. The caller must Release them.
+// connections, the attempt then fails without having locked the table. The sessions wait,
+// idle, until they are used, the RENAME and check sessions until well after the table is
+// locked, so their idle timeout is raised to cover that wait (see keepIdleSessionAlive and
+// Refresh). The caller must Release them.
 func (apl *Applier) ReserveAtomicCutOverConns(ctx context.Context) (*AtomicCutOverConns, error) {
 	const count = 3
 	if apl.cutOverDB == nil {
@@ -1746,7 +1761,11 @@ func (apl *Applier) ReserveAtomicCutOverConns(ctx context.Context) (*AtomicCutOv
 	ctx, cancel := context.WithTimeout(ctx, reserveAtomicCutOverConnsTimeout)
 	defer cancel()
 	conns := make([]*gosql.Conn, 0, count)
+	restores := make([]func(context.Context), 0, count)
 	release := func() {
+		for _, restore := range restores {
+			restore(ctx)
+		}
 		for _, conn := range conns {
 			_ = conn.Close()
 		}
@@ -1759,30 +1778,25 @@ func (apl *Applier) ReserveAtomicCutOverConns(ctx context.Context) (*AtomicCutOv
 			return nil, fmt.Errorf("failed to reserve cut-over connections: %w", err)
 		}
 		// An idle connection may have been closed by the server meanwhile: find out now, before
-		// the table is locked. A dead connection is discarded, and another one opened.
-		if lastErr = conn.PingContext(ctx); lastErr != nil {
+		// the table is locked. A dead connection is discarded, and another one opened. Each
+		// connection then waits, idle, while the others are reserved and until it is used, so
+		// its idle timeout is raised right away.
+		var restore func(context.Context)
+		if lastErr = conn.PingContext(ctx); lastErr == nil {
+			restore, lastErr = keepIdleSessionAlive(ctx, conn, apl.reservedSessionIdleTimeoutSeconds())
+		}
+		if lastErr != nil {
 			_ = conn.Close()
 			continue
 		}
 		conns = append(conns, conn)
+		restores = append(restores, restore)
 	}
 	if len(conns) < count {
 		release()
 		return nil, fmt.Errorf("failed to reserve cut-over connections: %w", lastErr)
 	}
-	reserved := &AtomicCutOverConns{Lock: conns[0], Rename: conns[1], Checks: conns[2]}
-	for _, conn := range []*gosql.Conn{reserved.Rename, reserved.Checks} {
-		restore, err := keepIdleSessionAlive(ctx, conn, apl.reservedSessionIdleTimeoutSeconds())
-		if err != nil {
-			for _, restore := range reserved.restores {
-				restore(ctx)
-			}
-			release()
-			return nil, fmt.Errorf("failed to keep reserved cut-over connections alive: %w", err)
-		}
-		reserved.restores = append(reserved.restores, restore)
-	}
-	return reserved, nil
+	return &AtomicCutOverConns{Lock: conns[0], Rename: conns[1], Checks: conns[2], restores: restores}, nil
 }
 
 // ExpectUsedLock expects the special hint voluntary lock to exist on given session. The check
@@ -1970,6 +1984,14 @@ func (apl *Applier) AtomicCutOverMagicLock(sessionIdChan chan int64, tableLocked
 		return err
 	}
 	defer apl.RevertAtomicCutOverWaitTimeout(tx)
+
+	refreshCtx, cancelRefresh := context.WithTimeout(context.Background(), reserveAtomicCutOverConnsTimeout)
+	err = conns.Refresh(refreshCtx)
+	cancelRefresh()
+	if err != nil {
+		tableLocked <- err
+		return err
+	}
 
 	query = fmt.Sprintf(`lock /* gh-ost */ tables %s.%s write, %s.%s write`,
 		sql.EscapeName(apl.migrationContext.DatabaseName),
