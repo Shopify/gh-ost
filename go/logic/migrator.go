@@ -1057,10 +1057,11 @@ func (mgtr *Migrator) cutOverTwoStep() (err error) {
 // makes sure it cannot still run on the server before releasing the lock. It gives up at
 // deadline.
 //
-// The table is locked meanwhile, so it checks again soon after a miss. Looking the session up
-// in performance_schema.threads is cheap, so the pause starts at a few milliseconds. Scanning
-// information_schema.processlist is not, and holds a lock that logins also need, so the pause
-// then depends on how long the scan took (see processListScanPause).
+// The table is locked meanwhile, so it checks again soon after a miss. An indexed lookup in
+// performance_schema.threads is cheap, so the pause starts at a few milliseconds. A check that
+// reads through every connection is not: information_schema.processlist, or threads without
+// an index, as on MySQL 5.7. The pause then depends on how long the check took (see
+// processListScanPause).
 func (mgtr *Migrator) waitForRenameToBlock(rename *atomicCutOverRename, sessionId int64, deadline time.Time) error {
 	ctx := mgtr.migrationContext.GetContext()
 	pollInterval := renameMetadataLockMinPollInterval
@@ -1083,7 +1084,7 @@ func (mgtr *Migrator) waitForRenameToBlock(rename *atomicCutOverRename, sessionI
 			return fmt.Errorf("rename session %d was not found blocked by its deadline: %w", sessionId, lastErr)
 		}
 		wait := pollInterval
-		if mgtr.applier.processListFromThreads.Load() {
+		if mgtr.applier.processListLookupIndexed() {
 			pollInterval = min(2*pollInterval, renameMetadataLockMaxPollInterval)
 		} else {
 			wait = processListScanPause(checkDuration)

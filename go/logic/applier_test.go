@@ -1045,17 +1045,32 @@ func (suite *ApplierTestSuite) TestWaitForRenameToBlockChecksOften() {
 // holds a lock that logins also need. Checks must then come at the pace of the scans, not
 // every few milliseconds, even when the RENAME takes a while to get going.
 func (suite *ApplierTestSuite) TestWaitForRenameToBlockPacesProcessListScans() {
+	suite.requireProcessListChecksPaced(false)
+}
+
+// On MySQL 5.7, performance_schema.threads has no index, so each check reads through every
+// connection. It is still preferred, as it takes no lock that logins need, but checks must come
+// at the pace of the scans, as on information_schema.processlist.
+func (suite *ApplierTestSuite) TestWaitForRenameToBlockPacesUnindexedThreadsLookups() {
+	suite.requireProcessListChecksPaced(true)
+}
+
+// requireProcessListChecksPaced checks that waiting for a RENAME that takes a second to get
+// going makes no more checks than scans allow, with checks on performance_schema.threads
+// without an index if fromThreads, or on information_schema.processlist otherwise.
+func (suite *ApplierTestSuite) requireProcessListChecksPaced(fromThreads bool) {
 	ctx := context.Background()
 	h := suite.lockForCutOver(5, nil)
-	h.applier.processListFromThreads.Store(false)
+	h.applier.processListFromThreads.Store(fromThreads)
+	h.applier.processListIndexed.Store(false)
 	migrator := NewMigrator(h.applier.migrationContext, "0.0.0")
 	migrator.applier = h.applier
 
-	// The scans, as counted by the server.
+	// The checks, as counted by the server: both queries name processlist columns.
 	scans := func() int64 {
 		var count gosql.NullInt64
 		suite.Require().NoError(suite.db.QueryRowContext(ctx, `SELECT SUM(count_star) FROM performance_schema.events_statements_summary_by_digest
-			WHERE digest_text LIKE '%information_schema%processlist%' AND digest_text NOT LIKE '%events_statements_summary_by_digest%'`).Scan(&count))
+			WHERE digest_text LIKE '%processlist%' AND digest_text NOT LIKE '%events_statements_summary_by_digest%'`).Scan(&count))
 		return count.Int64
 	}
 
@@ -1125,6 +1140,8 @@ func (suite *ApplierTestSuite) TestDetectProcessListSource() {
 	applier := newApplier("", "")
 	applier.DetectProcessListSource()
 	suite.Require().True(applier.processListFromThreads.Load())
+	// MySQL 8.0 indexes performance_schema.threads by processlist_id; 5.7 does not.
+	suite.Require().True(applier.processListIndexed.Load())
 
 	// With the metadata lock instrument disabled, as with --skip-metadata-lock-check.
 	_, err = suite.db.ExecContext(ctx, "UPDATE performance_schema.setup_instruments SET ENABLED = 'NO', TIMED = 'NO' WHERE NAME = 'wait/lock/metadata/sql/mdl'")
@@ -1137,6 +1154,7 @@ func (suite *ApplierTestSuite) TestDetectProcessListSource() {
 	suite.Require().False(applier.migrationContext.IsOpenMetadataLockInstruments)
 	applier.DetectProcessListSource()
 	suite.Require().True(applier.processListFromThreads.Load())
+	suite.Require().True(applier.processListIndexed.Load())
 
 	// An account that may read setup_instruments, but not threads.
 	const user, password = "gh-ost-no-threads", "no-threads-password"
@@ -1155,18 +1173,28 @@ func (suite *ApplierTestSuite) TestDetectProcessListSource() {
 	restricted := newApplier(user, password)
 	restricted.DetectProcessListSource()
 	suite.Require().False(restricted.processListFromThreads.Load())
+	suite.Require().False(restricted.processListLookupIndexed())
 }
 
-// A cheap performance_schema.threads lookup is cut short and retried; an
-// information_schema.processlist scan gets the time left until the deadline, so that a slow
-// scan is not restarted over and over.
+// An indexed performance_schema.threads lookup is cheap: it is cut short and retried. A check
+// that reads through every connection, on information_schema.processlist or on threads
+// without an index, gets the time left until the deadline, so that a slow scan is not
+// restarted over and over.
 func (suite *ApplierTestSuite) TestExpectProcessTimeout() {
 	applier := NewApplier(newTestMigrationContext())
-	applier.processListFromThreads.Store(true)
-	suite.Require().Equal(renameMetadataLockQueryTimeout, applier.expectProcessTimeout(3*time.Second))
-	applier.processListFromThreads.Store(false)
-	suite.Require().Equal(3*time.Second, applier.expectProcessTimeout(3*time.Second))
-	suite.Require().Equal(renameMetadataLockQueryTimeout, applier.expectProcessTimeout(10*time.Millisecond))
+	for _, source := range []struct {
+		fromThreads, indexed bool
+		want                 time.Duration
+	}{
+		{fromThreads: true, indexed: true, want: renameMetadataLockQueryTimeout},
+		{fromThreads: true, indexed: false, want: 3 * time.Second},
+		{fromThreads: false, indexed: false, want: 3 * time.Second},
+	} {
+		applier.processListFromThreads.Store(source.fromThreads)
+		applier.processListIndexed.Store(source.indexed)
+		suite.Require().Equal(source.want, applier.expectProcessTimeout(3*time.Second), "%+v", source)
+		suite.Require().Equal(renameMetadataLockQueryTimeout, applier.expectProcessTimeout(10*time.Millisecond), "%+v", source)
+	}
 }
 
 // Without metadata lock checks, e.g. with --skip-metadata-lock-check or without the

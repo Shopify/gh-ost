@@ -223,9 +223,11 @@ type Applier struct {
 	// see reserveKillConn.
 	killDB *gosql.DB
 
-	// processListFromThreads is whether ExpectProcess can use performance_schema.threads;
-	// see DetectProcessListSource.
+	// processListFromThreads is whether ExpectProcess can use performance_schema.threads, and
+	// processListIndexed whether it looks sessions up there by an index; see
+	// DetectProcessListSource.
 	processListFromThreads atomic.Bool
+	processListIndexed     atomic.Bool
 }
 
 func NewApplier(migrationContext *base.MigrationContext) *Applier {
@@ -919,6 +921,11 @@ func (apl *Applier) StateMetadataLockInstrument() error {
 // on and SELECT on the table, but no instrument: it does not depend on the metadata lock
 // instrument, nor on --skip-metadata-lock-check. Otherwise ExpectProcess falls back to
 // information_schema.processlist.
+//
+// It also checks whether that lookup uses the PROCESSLIST_ID index: MySQL 5.7, and MariaDB,
+// have no indexes on performance_schema tables, so there every lookup reads the whole table.
+// That still takes no lock that logins need, unlike information_schema.processlist, but it
+// is paced and budgeted like a scan (see expectProcessTimeout and processListScanPause).
 func (apl *Applier) DetectProcessListSource() {
 	query := `select /*+ MAX_EXECUTION_TIME(300) */ /* gh-ost */ 1 from performance_schema.threads where processlist_id = connection_id()`
 	var found int
@@ -926,27 +933,46 @@ func (apl *Applier) DetectProcessListSource() {
 	err := apl.db.QueryRow(query).Scan(&found)
 	apl.processListFromThreads.Store(err == nil)
 	if err != nil {
+		apl.processListIndexed.Store(false)
 		apl.migrationContext.Log.Infof("Cannot look sessions up in performance_schema.threads (%v); cut-over will read information_schema.processlist instead", err)
+		return
 	}
+	indexed := false
+	explain := `explain select /* gh-ost */ 1 from performance_schema.threads where processlist_id = connection_id()`
+	if err := sqlutils.QueryRowsMap(apl.db, explain, func(m sqlutils.RowMap) error {
+		indexed = m.GetString("key") != ""
+		return nil
+	}); err != nil {
+		apl.migrationContext.Log.Infof("Cannot tell whether performance_schema.threads is indexed (%v); treating it as unindexed", err)
+	}
+	apl.processListIndexed.Store(indexed)
+	apl.migrationContext.Log.Infof("Cut-over will look sessions up in performance_schema.threads (indexed: %t)", indexed)
 }
 
-// expectProcessTimeout caps one ExpectProcess check, made with untilDeadline left to wait.
-// Looking a session up in performance_schema.threads is cheap, so a slow check is cut short and
-// retried. Scanning information_schema.processlist takes time that grows with the number of
-// connections: a scan cut short would only be restarted, and might never finish, so it gets
+// processListLookupIndexed reports whether ExpectProcess looks sessions up by an index, rather
+// than reading through all of them.
+func (apl *Applier) processListLookupIndexed() bool {
+	return apl.processListFromThreads.Load() && apl.processListIndexed.Load()
+}
+
+// expectProcessTimeout caps one ExpectProcess check, made with untilDeadline left to wait. An
+// indexed lookup in performance_schema.threads is cheap, so a slow check is cut short and
+// retried. Otherwise the check reads through every connection, which takes time that grows with
+// their number: a check cut short would only be restarted, and might never finish, so it gets
 // the time left until the deadline instead.
 func (apl *Applier) expectProcessTimeout(untilDeadline time.Duration) time.Duration {
-	if apl.processListFromThreads.Load() {
+	if apl.processListLookupIndexed() {
 		return renameMetadataLockQueryTimeout
 	}
 	return max(renameMetadataLockQueryTimeout, untilDeadline)
 }
 
-// processListScanPause returns how long to pause after an information_schema.processlist scan
-// that took scanDuration, before scanning again. A scan holds the server's thread-list lock,
-// which logins also need, for a time that grows with the number of connections. Pausing ten
-// times as long keeps the scans holding it about a tenth of the time at most, while the
-// pause stays within processListScanMinPollInterval and processListScanMaxPollInterval.
+// processListScanPause returns how long to pause after a process-list check that read through
+// every connection, and took scanDuration, before checking again. Such a scan takes time that
+// grows with the number of connections; on information_schema.processlist, it also holds the
+// server's thread-list lock, which logins need. Pausing ten times as long keeps the scans
+// running about a tenth of the time at most, while the pause stays within
+// processListScanMinPollInterval and processListScanMaxPollInterval.
 func processListScanPause(scanDuration time.Duration) time.Duration {
 	return min(max(10*scanDuration, processListScanMinPollInterval), processListScanMaxPollInterval)
 }
@@ -1624,10 +1650,10 @@ func (apl *Applier) ExpectUsedLock(sessionId int64) error {
 // running a statement that contain the given hints. The check is bounded by timeout.
 //
 // When this account can read performance_schema.threads (see DetectProcessListSource), it
-// looks the session up there, by the indexed processlist_id. Otherwise it reads
-// information_schema.processlist, which builds a row for every connection while holding the
-// server's thread-list lock: slow with thousands of connections, and it holds up new logins
-// meanwhile.
+// looks the session up there by processlist_id, which is indexed from MySQL 8.0 on. Otherwise
+// it reads information_schema.processlist, which builds a row for every connection while
+// holding the server's thread-list lock: slow with thousands of connections, and it holds up
+// new logins meanwhile.
 func (apl *Applier) ExpectProcess(ctx context.Context, sessionId int64, stateHint, infoHint string, timeout time.Duration) error {
 	ctx, cancel, serverTimeoutMillis := checkQueryLimits(ctx, timeout)
 	defer cancel()
