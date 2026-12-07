@@ -1018,13 +1018,18 @@ func (apl *Applier) expectProcessTimeout(untilDeadline time.Duration) time.Durat
 }
 
 // processListScanPause returns how long to pause after a process-list check that read through
-// every connection, and took scanDuration, before checking again. Such a scan takes time that
-// grows with the number of connections; on information_schema.processlist, it also holds the
-// server's thread-list lock, which logins need. Pausing ten times as long keeps the scans
-// running about a tenth of the time at most, while the pause stays within
-// processListScanMinPollInterval and processListScanMaxPollInterval.
-func processListScanPause(scanDuration time.Duration) time.Duration {
-	return min(max(10*scanDuration, processListScanMinPollInterval), processListScanMaxPollInterval)
+// every connection, and took scanDuration, before checking again with untilDeadline left. Such
+// a scan takes time that grows with the number of connections; on information_schema
+// .processlist, it also holds the server's thread-list lock, which logins need. Pausing ten
+// times as long keeps the scans running about a tenth of the time at most, while the pause
+// stays within processListScanMinPollInterval and processListScanMaxPollInterval.
+//
+// The pause also leaves at least twice the scan's duration before the deadline: the next scan
+// then still has time to finish, within a budget whose server-side limit is shorter than the
+// budget itself (see checkQueryLimits). Close to the deadline, it scans again right away.
+func processListScanPause(scanDuration, untilDeadline time.Duration) time.Duration {
+	pause := min(max(10*scanDuration, processListScanMinPollInterval), processListScanMaxPollInterval)
+	return max(0, min(pause, untilDeadline-2*scanDuration))
 }
 
 // dropTriggers drop the triggers on the applied host

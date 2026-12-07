@@ -1138,12 +1138,28 @@ func (suite *ApplierTestSuite) requireProcessListChecksPaced(fromThreads bool) {
 	suite.Require().LessOrEqual(scansDuringWait, int64(13), "scans: %d in %s", scansDuringWait, elapsed)
 }
 
-// A scan pauses ten times its duration, within bounds.
+// A scan pauses ten times its duration, within bounds, but leaves the next scan time to finish
+// before the deadline.
 func (suite *ApplierTestSuite) TestProcessListScanPause() {
-	suite.Require().Equal(processListScanMinPollInterval, processListScanPause(0))
-	suite.Require().Equal(processListScanMinPollInterval, processListScanPause(time.Millisecond))
-	suite.Require().Equal(300*time.Millisecond, processListScanPause(30*time.Millisecond))
-	suite.Require().Equal(processListScanMaxPollInterval, processListScanPause(200*time.Millisecond))
+	farFromDeadline := 5 * time.Second
+	suite.Require().Equal(processListScanMinPollInterval, processListScanPause(0, farFromDeadline))
+	suite.Require().Equal(processListScanMinPollInterval, processListScanPause(time.Millisecond, farFromDeadline))
+	suite.Require().Equal(300*time.Millisecond, processListScanPause(30*time.Millisecond, farFromDeadline))
+	suite.Require().Equal(processListScanMaxPollInterval, processListScanPause(200*time.Millisecond, farFromDeadline))
+
+	// With --cut-over-lock-timeout-seconds=2 and scans of 600 ms, a first scan that misses ends
+	// 1.4 s before the deadline. A 1 s pause would leave the next scan a 400 ms server-side limit.
+	scan := 600 * time.Millisecond
+	untilDeadline := 2*time.Second - scan
+	pause := processListScanPause(scan, untilDeadline)
+	suite.Require().Equal(200*time.Millisecond, pause)
+	applier := NewApplier(newTestMigrationContext())
+	_, cancel, serverLimitMillis := checkQueryLimits(context.Background(), applier.expectProcessTimeout(untilDeadline-pause))
+	cancel()
+	suite.Require().GreaterOrEqual(time.Duration(serverLimitMillis)*time.Millisecond, scan, "the next scan cannot finish")
+
+	// Closer to the deadline than that, it scans again right away.
+	suite.Require().Equal(time.Duration(0), processListScanPause(scan, 400*time.Millisecond))
 }
 
 // performance_schema.threads is used whenever this account can read it, whatever the state of

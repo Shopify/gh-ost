@@ -1108,7 +1108,7 @@ func (mgtr *Migrator) waitForRenameToBlock(checks rowQuerier, rename *atomicCutO
 		if mgtr.applier.processListLookupIndexed() {
 			pollInterval = min(2*pollInterval, renameMetadataLockMaxPollInterval)
 		} else {
-			wait = processListScanPause(checkDuration)
+			wait = processListScanPause(checkDuration, untilDeadline)
 		}
 		pause := time.NewTimer(min(wait, untilDeadline))
 		select {
