@@ -1448,6 +1448,83 @@ func (suite *MigratorTestSuite) TestCutOverRetriesAfterRenameIsKilled() {
 	suite.Require().Equal(1, count)
 }
 
+// Simulate a RENAME connection whose client never receives a response after it
+// reports its session id. A KILL on another connection cannot unblock the client.
+func (suite *MigratorTestSuite) TestCutOverRetriesAfterRenameClientStalls() {
+	ctx := context.Background()
+	_, err := suite.db.ExecContext(ctx, fmt.Sprintf("CREATE TABLE %s (id INT PRIMARY KEY)", getTestTableName()))
+	suite.Require().NoError(err)
+	connectionConfig, err := getTestConnectionConfig(ctx, suite.mysqlContainer)
+	suite.Require().NoError(err)
+
+	spy := &handoffOutcomeSpy{}
+	migrationContext := newTestMigrationContext()
+	migrationContext.ApplierConnectionConfig = connectionConfig
+	migrationContext.InspectorConnectionConfig = connectionConfig
+	migrationContext.SetConnectionConfig("innodb")
+	migrationContext.AllowSetupMetadataLockInstruments = true
+	migrationContext.AlterStatementOptions = "ADD COLUMN foobar varchar(255)"
+	migrationContext.CutOverLockTimeoutSeconds = 1
+	migrationContext.Metrics = spy
+
+	original := setRenameLockWaitTimeout
+	defer func() { setRenameLockWaitTimeout = original }()
+	var firstAttempt sync.Once
+	stalled := make(chan struct{})
+	stopStall := make(chan struct{})
+	handoffAtCancellation := make(chan []metrics.RenameHandoffOutcome, 1)
+	setRenameLockWaitTimeout = func(ctx context.Context, tx *gosql.Tx, seconds int64) error {
+		first := false
+		firstAttempt.Do(func() { first = true })
+		if !first {
+			return original(ctx, tx, seconds)
+		}
+		close(stalled)
+		select {
+		case <-ctx.Done():
+			handoffAtCancellation <- spy.Outcomes()
+			return ctx.Err()
+		case <-stopStall:
+			return errors.New("test released the stalled RENAME")
+		}
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		done <- NewMigrator(migrationContext, "0.0.0").Migrate()
+	}()
+	select {
+	case <-stalled:
+	case err := <-done:
+		suite.FailNow("RENAME never reached the stalled operation", "%v", err)
+	case <-time.After(30 * time.Second):
+		close(stopStall)
+		<-done
+		suite.FailNow("RENAME never reached the stalled operation")
+	}
+	select {
+	case err := <-done:
+		suite.Require().NoError(err)
+	case <-time.After(15 * time.Second):
+		close(stopStall)
+		<-done
+		suite.FailNow("migration did not retry after the stalled RENAME was killed")
+	}
+
+	select {
+	case outcomes := <-handoffAtCancellation:
+		suite.Require().Equal([]metrics.RenameHandoffOutcome{metrics.RenameHandoffRenameKilled}, outcomes)
+	default:
+		suite.FailNow("the stalled RENAME was never canceled")
+	}
+	suite.Require().Equal([]metrics.RenameHandoffOutcome{
+		metrics.RenameHandoffRenameKilled, metrics.RenameHandoffConfirmed,
+	}, spy.Outcomes())
+	var tableName, createTableSQL string
+	suite.Require().NoError(suite.db.QueryRow("SHOW CREATE TABLE "+getTestTableName()).Scan(&tableName, &createTableSQL))
+	suite.Require().Contains(createTableSQL, "foobar")
+}
+
 // When a cut-over attempt releases the lock without confirming that the RENAME was stopped,
 // the migration stops with ErrCutOverRenameNotStopped rather than trying again: the RENAME
 // may still swap the tables. Here the KILL gets no answer, and the RENAME waits on a session

@@ -838,7 +838,7 @@ func (suite *ApplierTestSuite) lockForCutOver(lockTimeoutSeconds int64, configur
 func (h *atomicCutOverTestHarness) startRename() {
 	renameSessionIdChan := make(chan int64, 2)
 	go func() {
-		_ = h.applier.AtomicCutoverRename(renameSessionIdChan, h.tablesRenamed, h.rename, h.conns.Rename)
+		_ = h.applier.AtomicCutoverRename(context.Background(), renameSessionIdChan, h.tablesRenamed, h.rename, h.conns.Rename)
 	}()
 	h.renameSessionId = <-renameSessionIdChan
 	h.suite.Require().Eventually(func() bool {

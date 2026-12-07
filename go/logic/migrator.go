@@ -1132,6 +1132,9 @@ func (mgtr *Migrator) atomicCutOver() (err error) {
 	// Deferred first, so it runs last: releasing waits for the lock and RENAME sessions to end,
 	// so the handoff deferred below must have been sent by then.
 	defer conns.Release()
+	renameCtx, cancelRename := context.WithCancel(context.WithoutCancel(mgtr.migrationContext.GetContext()))
+	defer cancelRename()
+	rename := newAtomicCutOverRename()
 
 	atomic.StoreInt64(&mgtr.migrationContext.InCutOverCriticalSectionFlag, 1)
 	defer atomic.StoreInt64(&mgtr.migrationContext.InCutOverCriticalSectionFlag, 0)
@@ -1159,10 +1162,14 @@ func (mgtr *Migrator) atomicCutOver() (err error) {
 			err = lockSessionErr
 		}
 		if renameExited != nil {
+			// A confirmed server-side KILL can leave the client socket stalled.
+			// Cancel outstanding I/O after the lock session has finished the handoff.
+			if !rename.hasReturned() {
+				cancelRename()
+			}
 			<-renameExited
 		}
 	}()
-	rename := newAtomicCutOverRename()
 
 	atomic.StoreInt64(&mgtr.migrationContext.AllEventsUpToLockProcessedInjectedFlag, 0)
 
@@ -1209,7 +1216,7 @@ func (mgtr *Migrator) atomicCutOver() (err error) {
 	go func() {
 		defer close(renameExited)
 		// Only returns once the lock session is done; see rename.Returned() for the RENAME itself.
-		_ = mgtr.applier.AtomicCutoverRename(renameSessionIdChan, tablesRenamed, rename, conns.Rename)
+		_ = mgtr.applier.AtomicCutoverRename(renameCtx, renameSessionIdChan, tablesRenamed, rename, conns.Rename)
 	}()
 	go func() {
 		<-rename.Returned()

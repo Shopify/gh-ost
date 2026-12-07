@@ -2292,13 +2292,20 @@ func (apl *Applier) killRenameSession(killConn *gosql.Conn, rename *atomicCutOve
 	}
 }
 
+// setRenameLockWaitTimeout applies the RENAME session timeout. Tests replace it to
+// simulate a stalled client socket while the lock and kill connections stay healthy.
+var setRenameLockWaitTimeout = func(ctx context.Context, tx *gosql.Tx, seconds int64) error {
+	_, err := tx.ExecContext(ctx, fmt.Sprintf(`set /* gh-ost */ session lock_wait_timeout:=%d`, seconds))
+	return err
+}
+
 // AtomicCutoverRename issues the atomic RENAME, which is expected to block behind the
 // cut-over lock, on conn, and reports on rename. It holds on to conn, and with it the RENAME
 // session, until the lock session is done with it (see atomicCutOverRename.releaseSession),
 // and discards conn if a KILL may still arrive (see atomicCutOverRename.discardSession): a
 // KILL meant for the RENAME must never reach a session that was handed to other work. The
 // caller releases conn.
-func (apl *Applier) AtomicCutoverRename(sessionIdChan chan int64, tablesRenamed chan<- error, rename *atomicCutOverRename, conn *gosql.Conn) error {
+func (apl *Applier) AtomicCutoverRename(ctx context.Context, sessionIdChan chan int64, tablesRenamed chan<- error, rename *atomicCutOverRename, conn *gosql.Conn) error {
 	var tx *gosql.Tx
 	var renameIssued bool
 	var renameErr error
@@ -2310,30 +2317,29 @@ func (apl *Applier) AtomicCutoverRename(sessionIdChan chan int64, tablesRenamed 
 		if tx != nil {
 			tx.Rollback()
 		}
-		if rename.discard.Load() {
+		if ctx.Err() != nil || rename.discard.Load() {
 			// Returning driver.ErrBadConn makes database/sql close the connection, rather than
 			// give it back to the pool on release.
 			_ = conn.Raw(func(any) error { return driver.ErrBadConn })
 		}
 	}()
 	var err error
-	if tx, err = conn.BeginTx(context.Background(), nil); err != nil {
+	if tx, err = conn.BeginTx(ctx, nil); err != nil {
 		return err
 	}
 	var sessionId int64
-	if err := tx.QueryRow(`select /* gh-ost */ connection_id()`).Scan(&sessionId); err != nil {
+	if err := tx.QueryRowContext(ctx, `select /* gh-ost */ connection_id()`).Scan(&sessionId); err != nil {
 		return err
 	}
 	rename.sessionId.Store(sessionId)
 	sessionIdChan <- sessionId
 
 	apl.migrationContext.Log.Infof("Setting RENAME timeout as %d seconds", apl.migrationContext.CutOverLockTimeoutSeconds)
-	query := fmt.Sprintf(`set /* gh-ost */ session lock_wait_timeout:=%d`, apl.migrationContext.CutOverLockTimeoutSeconds)
-	if _, err := tx.Exec(query); err != nil {
+	if err := setRenameLockWaitTimeout(ctx, tx, apl.migrationContext.CutOverLockTimeoutSeconds); err != nil {
 		return err
 	}
 
-	query = fmt.Sprintf(`rename /* gh-ost */ table %s.%s to %s.%s, %s.%s to %s.%s`,
+	query := fmt.Sprintf(`rename /* gh-ost */ table %s.%s to %s.%s, %s.%s to %s.%s`,
 		sql.EscapeName(apl.migrationContext.DatabaseName),
 		sql.EscapeName(apl.migrationContext.OriginalTableName),
 		sql.EscapeName(apl.migrationContext.DatabaseName),
@@ -2345,7 +2351,7 @@ func (apl *Applier) AtomicCutoverRename(sessionIdChan chan int64, tablesRenamed 
 	)
 	apl.migrationContext.Log.Infof("Issuing and expecting this to block: %s", query)
 	renameIssued = true
-	if _, renameErr = tx.Exec(query); renameErr != nil {
+	if _, renameErr = tx.ExecContext(ctx, query); renameErr != nil {
 		tablesRenamed <- renameErr
 		return apl.migrationContext.Log.Errore(renameErr)
 	}
