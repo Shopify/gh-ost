@@ -1056,20 +1056,22 @@ func (mgtr *Migrator) atomicCutOver() (err error) {
 	atomic.StoreInt64(&mgtr.migrationContext.InCutOverCriticalSectionFlag, 1)
 	defer atomic.StoreInt64(&mgtr.migrationContext.InCutOverCriticalSectionFlag, 0)
 
-	okToUnlockTable := make(chan bool, 4)
+	// On a handoff, the lock session releases the lock as soon as the RENAME, if issued,
+	// takes the original table ahead of any queued DML, or can no longer run at all.
+	okToUnlockTable := make(chan *AtomicCutOverRenameHandoff, 4)
 	defer func() {
-		okToUnlockTable <- true
+		okToUnlockTable <- &AtomicCutOverRenameHandoff{Abort: true}
 	}()
+	rename := newAtomicCutOverRename()
 
 	atomic.StoreInt64(&mgtr.migrationContext.AllEventsUpToLockProcessedInjectedFlag, 0)
 
 	lockOriginalSessionIdChan := make(chan int64, 2)
 	tableLocked := make(chan error, 2)
 	tableUnlocked := make(chan error, 2)
-	var renameLockSessionId int64
 	phaseStartTime := time.Now()
 	go func() {
-		if err := mgtr.applier.AtomicCutOverMagicLock(lockOriginalSessionIdChan, tableLocked, okToUnlockTable, tableUnlocked, &renameLockSessionId); err != nil {
+		if err := mgtr.applier.AtomicCutOverMagicLock(lockOriginalSessionIdChan, tableLocked, okToUnlockTable, tableUnlocked, rename); err != nil {
 			mgtr.migrationContext.Log.Errore(err)
 		}
 	}()
@@ -1098,23 +1100,27 @@ func (mgtr *Migrator) atomicCutOver() (err error) {
 	phaseStartTime = time.Now()
 	mgtr.migrationContext.RenameTablesStartTime = phaseStartTime
 
-	var tableRenameKnownToHaveFailed int64
 	renameSessionIdChan := make(chan int64, 2)
 	tablesRenamed := make(chan error, 2)
 	go func() {
-		if err := mgtr.applier.AtomicCutoverRename(renameSessionIdChan, tablesRenamed); err != nil {
-			// Abort! Release the lock
-			atomic.StoreInt64(&tableRenameKnownToHaveFailed, 1)
-			okToUnlockTable <- true
-		}
+		// Only returns once the lock session is done; see rename.Returned() for the RENAME itself.
+		_ = mgtr.applier.AtomicCutoverRename(renameSessionIdChan, tablesRenamed, rename)
+	}()
+	go func() {
+		<-rename.Returned()
+		// While the lock is held, the RENAME can only return by failing. Abort! Release the
+		// lock, once the lock session has made sure the RENAME cannot run anymore. (If the
+		// RENAME returns after the lock is released, this handoff is never read.)
+		okToUnlockTable <- &AtomicCutOverRenameHandoff{Abort: true}
 	}()
 	renameSessionId := <-renameSessionIdChan
 	mgtr.migrationContext.Log.Infof("Session renaming tables is %+v", renameSessionId)
 
 	waitForRename := func() error {
-		if atomic.LoadInt64(&tableRenameKnownToHaveFailed) == 1 {
-			// We return `nil` here so as to avoid the `retry`. The RENAME has failed,
-			// it won't show up in PROCESSLIST, no point in waiting
+		if rename.hasReturned() {
+			// We return `nil` here so as to avoid the `retry`. The RENAME has failed, so
+			// there is no point in waiting for it; the lock session makes sure it cannot
+			// still run on the server before releasing the lock.
 			return nil
 		}
 		return mgtr.applier.ExpectProcess(renameSessionId, "metadata lock", "rename")
@@ -1123,10 +1129,10 @@ func (mgtr *Migrator) atomicCutOver() (err error) {
 	if err := mgtr.retryOperation(waitForRename, true); err != nil {
 		metrics.RecordCutOverPhase(mgtr.migrationContext.Metrics, metrics.CutOverPhaseMagicRename, time.Since(phaseStartTime), err)
 		// Abort! Release the lock
-		okToUnlockTable <- true
+		okToUnlockTable <- &AtomicCutOverRenameHandoff{Abort: true}
 		return err
 	}
-	if atomic.LoadInt64(&tableRenameKnownToHaveFailed) == 0 {
+	if !rename.hasReturned() {
 		mgtr.migrationContext.Log.Infof("Found atomic RENAME to be blocking, as expected. Double checking the lock is still in place (though I don't strictly have to)")
 	}
 	if err := mgtr.applier.ExpectUsedLock(lockOriginalSessionId); err != nil {
@@ -1139,9 +1145,12 @@ func (mgtr *Migrator) atomicCutOver() (err error) {
 	// Now that we've found the RENAME blocking, AND the locking connection still alive,
 	// we know it is safe to proceed to release the lock
 
-	renameLockSessionId = renameSessionId
 	unlockStartTime := time.Now()
-	okToUnlockTable <- true
+	okToUnlockTable <- &AtomicCutOverRenameHandoff{
+		// The earliest moment the RENAME can time out on the magic table: it sets its
+		// lock_wait_timeout after phaseStartTime.
+		Deadline: phaseStartTime.Add(time.Duration(mgtr.migrationContext.CutOverLockTimeoutSeconds) * time.Second),
+	}
 	// BAM! magic table dropped, original table lock is released
 	// -> RENAME released -> queries on original are unblocked.
 	if err := <-tableUnlocked; err != nil {
