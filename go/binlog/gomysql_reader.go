@@ -134,13 +134,19 @@ func (gmr *GoMySQLReader) flushTransactionMetrics() {
 	}
 	emit := gmr.migrationContext.Metrics
 	metrics.RecordBinlogTransactionSize(emit, gmr.transactionRowEventTotal, gmr.transactionRowTotal, !gmr.transactionRowsUnknown)
+	gmr.resetTransactionMetrics()
+}
+
+func (gmr *GoMySQLReader) resetTransactionMetrics() {
 	gmr.transactionRowEventTotal = 0
 	gmr.transactionRowTotal = 0
 	gmr.transactionRowsUnknown = false
 }
 
 func (gmr *GoMySQLReader) onGTIDEvent(gtidEvent gomysql.BinlogGTIDEvent) {
-	gmr.flushTransactionMetrics()
+	// A new transaction discards incomplete/replayed metric counts. Completion
+	// is recorded at XID, independently of positioning or checkpoint state.
+	gmr.resetTransactionMetrics()
 
 	// Both flavors mark transaction boundaries, but only MySQL GTID events
 	// provide transaction length and parallel replication sequence numbers.
@@ -234,9 +240,6 @@ func (gmr *GoMySQLReader) handleRowsEvent(ev *replication.BinlogEvent, rowsEvent
 }
 
 func (gmr *GoMySQLReader) completeTransaction(event *replication.XIDEvent, entriesChannel chan<- *BinlogEntry) error {
-	if !gmr.migrationContext.UseGTIDs {
-		gmr.flushTransactionMetrics()
-	}
 	var coords mysql.BinlogCoordinates
 	if gmr.migrationContext.UseGTIDs && event.GSet != nil {
 		coords = (&mysql.GTIDBinlogCoordinates{GTIDSet: event.GSet}).Clone()
@@ -256,6 +259,7 @@ func (gmr *GoMySQLReader) completeTransaction(event *replication.XIDEvent, entri
 		}
 		gmr.transactionHasRows = false
 	}
+	gmr.flushTransactionMetrics()
 	// Reconnect only after all rows and their completion marker were delivered.
 	gmr.LastTrxCoords = coords
 	return nil
@@ -290,18 +294,18 @@ func (gmr *GoMySQLReader) StreamEvents(canStopStreaming func() bool, entriesChan
 			// implement BinlogGTIDEvent.GTIDNext() returning the GTID about to
 			// be applied. We advance currentCoordinates by merging it into the
 			// running GTID set, regardless of flavor.
-			if !gmr.migrationContext.UseGTIDs {
-				continue
-			}
 			gtidEvent, ok := ev.Event.(gomysql.BinlogGTIDEvent)
 			if !ok {
 				return fmt.Errorf("unexpected GTID event type: %T", ev.Event)
+			}
+			gmr.onGTIDEvent(gtidEvent)
+			if !gmr.migrationContext.UseGTIDs {
+				continue
 			}
 			nextGTID, err := gtidEvent.GTIDNext()
 			if err != nil {
 				return err
 			}
-			gmr.onGTIDEvent(gtidEvent)
 			gmr.currentCoordinatesMutex.Lock()
 			if gmr.LastTrxCoords != nil {
 				gmr.currentCoordinates = gmr.LastTrxCoords.Clone()
