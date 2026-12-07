@@ -174,6 +174,13 @@ func isRetryableCheckError(err error) bool {
 	return errors.As(err, &notFound) || errors.As(err, &mysqlErr)
 }
 
+// ErrCutOverRenameNotStopped means that a cut-over attempt released the lock on the original
+// table without knowing whether the RENAME could still run, because it could not confirm that
+// the RENAME was killed. Writes may then have reached the original table before the RENAME
+// swapped it with the ghost table, and be missing from the new table. Neither this attempt
+// nor another can tell, so the migration stops.
+var ErrCutOverRenameNotStopped = errors.New("released the cut-over lock without confirming that the RENAME was stopped")
+
 // AtomicCutOverRenameHandoff tells the session holding the atomic cut-over lock that it may
 // release the lock, once it has made sure the RENAME takes the original table before any
 // queued DML, or cannot run at all.
@@ -1916,7 +1923,9 @@ func (apl *Applier) RevertAtomicCutOverWaitTimeout(tx *gosql.Tx) {
 // AtomicCutOverMagicLock locks the original and magic tables, then waits on okToUnlockTable.
 // Before releasing the lock, it makes sure that rename, if issued, either takes the original
 // table ahead of any queued DML or can no longer run (see handOverLockToRename). A nil
-// handoff is treated as an abort. It runs on conns.Lock, and checks on conns.Checks.
+// handoff is treated as an abort. It runs on conns.Lock, and checks on conns.Checks. If it
+// had to release the lock without confirming that the RENAME was stopped, it reports
+// ErrCutOverRenameNotStopped on tableUnlocked, and returns it.
 func (apl *Applier) AtomicCutOverMagicLock(sessionIdChan chan int64, tableLocked chan<- error, okToUnlockTable <-chan *AtomicCutOverRenameHandoff, tableUnlocked chan<- error, rename *atomicCutOverRename, conns *AtomicCutOverConns) error {
 	// However this ends, this session can no longer KILL the RENAME session afterwards.
 	defer rename.releaseSession()
@@ -2035,9 +2044,10 @@ func (apl *Applier) AtomicCutOverMagicLock(sessionIdChan chan int64, tableLocked
 	}
 
 	// Make sure the RENAME, not queued DML, gets the original table once it is unlocked.
-	var handoffOutcome string
+	var handoffOutcome metrics.RenameHandoffOutcome
 	var handoffDuration time.Duration
-	if rename.SessionId() > 0 {
+	renameSessionId := rename.SessionId()
+	if renameSessionId > 0 {
 		handoffStartTime := time.Now()
 		switch {
 		case handoff == nil || handoff.Abort:
@@ -2066,6 +2076,19 @@ func (apl *Applier) AtomicCutOverMagicLock(sessionIdChan chan int64, tableLocked
 	if handoffOutcome != "" {
 		metrics.RecordCutOverRenameHandoff(apl.migrationContext.Metrics, handoffOutcome, handoffDuration)
 	}
+	if handoffOutcome == metrics.RenameHandoffKillTimedOut {
+		if err != nil {
+			apl.migrationContext.Log.Errore(err)
+		}
+		err = fmt.Errorf("%w: rename session %d may have swapped, or may still swap, %s and %s after writes reached %s, and the new table would then be missing them; not retrying, check whether the tables were swapped before resuming or cleaning up",
+			ErrCutOverRenameNotStopped, renameSessionId,
+			sql.EscapeName(apl.migrationContext.OriginalTableName),
+			sql.EscapeName(apl.migrationContext.GetGhostTableName()),
+			sql.EscapeName(apl.migrationContext.OriginalTableName),
+		)
+		tableUnlocked <- err
+		return apl.migrationContext.Log.Errore(err)
+	}
 	if err != nil {
 		tableUnlocked <- err
 		return apl.migrationContext.Log.Errore(err)
@@ -2093,7 +2116,7 @@ func (apl *Applier) AtomicCutOverMagicLock(sessionIdChan chan int64, tableLocked
 // renameMetadataLockQueryTimeout. killConn is the connection to kill the RENAME on, if need
 // be, and checks the connection to check on. It returns the outcome, one of the
 // metrics.RenameHandoff* values.
-func (apl *Applier) handOverLockToRename(killConn *gosql.Conn, checks rowQuerier, rename *atomicCutOverRename, deadline time.Time) string {
+func (apl *Applier) handOverLockToRename(killConn *gosql.Conn, checks rowQuerier, rename *atomicCutOverRename, deadline time.Time) metrics.RenameHandoffOutcome {
 	ctx := apl.migrationContext.GetContext()
 	sessionId := rename.SessionId()
 	if minDeadline := time.Now().Add(renameHandoffMinWait); deadline.Before(minDeadline) {
@@ -2177,7 +2200,7 @@ func (apl *Applier) reserveKillConn() (conn *gosql.Conn, restore func(context.Co
 // the KILL is repeated until then. The RENAME session stays out of the connection pool until
 // the lock session is done (see AtomicCutoverRename), so these KILLs cannot reach unrelated
 // work. It returns the outcome, one of the metrics.RenameHandoff* values.
-func (apl *Applier) killRenameSession(killConn *gosql.Conn, rename *atomicCutOverRename) string {
+func (apl *Applier) killRenameSession(killConn *gosql.Conn, rename *atomicCutOverRename) metrics.RenameHandoffOutcome {
 	sessionId := rename.SessionId()
 	if rename.hasReturned() && rename.endedOnServer() {
 		apl.migrationContext.Log.Infof("Rename session %d has already returned; nothing to kill", sessionId)

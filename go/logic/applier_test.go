@@ -908,8 +908,8 @@ func (h *atomicCutOverTestHarness) waitRenameReturned() {
 
 // requireHandoffOutcome checks the rename handoff metrics. Only call it once the tables are
 // unlocked: the metrics are emitted just before.
-func (suite *ApplierTestSuite) requireHandoffOutcome(h *atomicCutOverTestHarness, outcome string) {
-	tags := []string{"outcome:" + outcome}
+func (suite *ApplierTestSuite) requireHandoffOutcome(h *atomicCutOverTestHarness, outcome metrics.RenameHandoffOutcome) {
+	tags := []string{"outcome:" + string(outcome)}
 	suite.Require().Equal([]string{"cut_over.rename_handoffs_total"}, h.metrics.countNames)
 	suite.Require().Equal([][]string{tags}, h.metrics.countTags)
 	suite.Require().Equal([]string{"cut_over.rename_handoff_duration_milliseconds"}, h.metrics.histogramNames)
@@ -965,7 +965,7 @@ func (suite *ApplierTestSuite) TestAtomicCutOverChecksRenameBeforeKillingIt() {
 // A KILL that gets no answer, e.g. from a server that stopped answering, must not keep the
 // table locked: it is given up at the end of the grace period, the lock is released on the
 // lock session's own connection, and the RENAME's connection is marked to be discarded, since
-// the KILL may still arrive later.
+// the KILL may still arrive later. The lock session reports that the RENAME may still run.
 func (suite *ApplierTestSuite) TestAtomicCutOverBoundsKillThatGetsNoAnswer() {
 	defer func(old time.Duration) { killedRenameGracePeriod = old }(killedRenameGracePeriod)
 	killedRenameGracePeriod = 300 * time.Millisecond
@@ -981,16 +981,19 @@ func (suite *ApplierTestSuite) TestAtomicCutOverBoundsKillThatGetsNoAnswer() {
 
 	start := time.Now()
 	h.okToUnlockTable <- &AtomicCutOverRenameHandoff{Abort: true}
-	suite.Require().NoError(h.waitUnlocked())
+	suite.Require().ErrorIs(h.waitUnlocked(), ErrCutOverRenameNotStopped)
 	suite.Require().GreaterOrEqual(time.Since(start), killedRenameGracePeriod)
 	suite.Require().Less(time.Since(start), 2*time.Second)
 	suite.requireHandoffOutcome(h, metrics.RenameHandoffKillTimedOut)
 	suite.Require().True(h.rename.discard.Load())
+	<-h.lockSessionExited
 
-	// Not killed, the RENAME goes ahead once the ghost table is released: the accepted cost of
-	// a KILL that cannot be confirmed.
+	// Not killed, the RENAME swaps the tables once the ghost table is released, although the
+	// attempt was aborted and the original table was unlocked meanwhile: hence the error,
+	// which stops the migration.
 	releaseGhost()
 	suite.Require().NoError(h.waitRenamed(5 * time.Second))
+	suite.requireTablesSwapped()
 }
 
 // When a KILL may still arrive after the lock session is done, the RENAME's connection is
@@ -1688,7 +1691,7 @@ func (suite *ApplierTestSuite) TestAtomicCutOverKillsRenameWhenMigrationIsAborte
 }
 
 // If the RENAME session cannot be killed, the lock is released anyway after the grace
-// period rather than held indefinitely, and the outcome says so.
+// period rather than held indefinitely, and the outcome and the error say so.
 func (suite *ApplierTestSuite) TestAtomicCutOverReleasesLockWhenRenameSessionCannotBeKilled() {
 	ctx := context.Background()
 	defer func(old time.Duration) { killedRenameGracePeriod = old }(killedRenameGracePeriod)
@@ -1723,7 +1726,7 @@ func (suite *ApplierTestSuite) TestAtomicCutOverReleasesLockWhenRenameSessionCan
 
 	start := time.Now()
 	h.okToUnlockTable <- &AtomicCutOverRenameHandoff{}
-	suite.Require().NoError(h.waitUnlocked())
+	suite.Require().ErrorIs(h.waitUnlocked(), ErrCutOverRenameNotStopped)
 	suite.Require().GreaterOrEqual(time.Since(start), killedRenameGracePeriod)
 	suite.requireHandoffOutcome(h, metrics.RenameHandoffKillTimedOut)
 

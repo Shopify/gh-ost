@@ -1141,6 +1141,8 @@ func (mgtr *Migrator) atomicCutOver() (err error) {
 	okToUnlockTable := make(chan *AtomicCutOverRenameHandoff, 4)
 	// Closed when the lock session and RENAME goroutines exit; set once they are started.
 	var lockSessionExited, renameExited chan struct{}
+	// What the lock session returned; set before lockSessionExited is closed.
+	var lockSessionErr error
 	defer func() {
 		okToUnlockTable <- &AtomicCutOverRenameHandoff{Abort: true}
 		// Let this attempt finish before another one can start: the lock session releases the
@@ -1148,6 +1150,13 @@ func (mgtr *Migrator) atomicCutOver() (err error) {
 		// its connection after that.
 		if lockSessionExited != nil {
 			<-lockSessionExited
+		}
+		if errors.Is(lockSessionErr, ErrCutOverRenameNotStopped) {
+			// The lock was released while the RENAME could still run, so writes may be missing
+			// from the new table: neither a success nor another attempt can be trusted. Abort
+			// right away, so that the retrier stops before another attempt.
+			mgtr.abort(lockSessionErr)
+			err = lockSessionErr
 		}
 		if renameExited != nil {
 			<-renameExited
@@ -1164,8 +1173,9 @@ func (mgtr *Migrator) atomicCutOver() (err error) {
 	lockSessionExited = make(chan struct{})
 	go func() {
 		defer close(lockSessionExited)
-		if err := mgtr.applier.AtomicCutOverMagicLock(lockOriginalSessionIdChan, tableLocked, okToUnlockTable, tableUnlocked, rename, conns); err != nil {
-			mgtr.migrationContext.Log.Errore(err)
+		lockSessionErr = mgtr.applier.AtomicCutOverMagicLock(lockOriginalSessionIdChan, tableLocked, okToUnlockTable, tableUnlocked, rename, conns)
+		if lockSessionErr != nil {
+			mgtr.migrationContext.Log.Errore(lockSessionErr)
 		}
 	}()
 	if err := <-tableLocked; err != nil {

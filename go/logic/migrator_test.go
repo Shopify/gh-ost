@@ -1358,7 +1358,7 @@ func (suite *MigratorTestSuite) TestCutOverLossDataCaseLockGhostBeforeRename() {
 // goroutines.
 type handoffOutcomeSpy struct {
 	mu       sync.Mutex
-	outcomes []string
+	outcomes []metrics.RenameHandoffOutcome
 }
 
 func (s *handoffOutcomeSpy) Gauge(_ string, _ float64, _ ...string)     {}
@@ -1370,13 +1370,13 @@ func (s *handoffOutcomeSpy) Count(name string, _ int64, tags ...string) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.outcomes = append(s.outcomes, strings.TrimPrefix(tags[0], "outcome:"))
+	s.outcomes = append(s.outcomes, metrics.RenameHandoffOutcome(strings.TrimPrefix(tags[0], "outcome:")))
 }
 
-func (s *handoffOutcomeSpy) Outcomes() []string {
+func (s *handoffOutcomeSpy) Outcomes() []metrics.RenameHandoffOutcome {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return append([]string(nil), s.outcomes...)
+	return append([]metrics.RenameHandoffOutcome(nil), s.outcomes...)
 }
 
 // A cut-over attempt whose RENAME cannot reach the original table, here because a session
@@ -1446,6 +1446,77 @@ func (suite *MigratorTestSuite) TestCutOverRetriesAfterRenameIsKilled() {
 	var count int
 	suite.Require().NoError(suite.db.QueryRow("SELECT COUNT(*) FROM " + getTestTableName()).Scan(&count))
 	suite.Require().Equal(1, count)
+}
+
+// When a cut-over attempt releases the lock without confirming that the RENAME was stopped,
+// the migration stops with ErrCutOverRenameNotStopped rather than trying again: the RENAME
+// may still swap the tables. Here the KILL gets no answer, and the RENAME waits on a session
+// reading the ghost table. Since the RENAME times out on the ghost table shortly after the
+// handoff's deadline, an attempt may find it gone instead and be retried; the migration must
+// stop after the first attempt that cannot confirm it.
+func (suite *MigratorTestSuite) TestCutOverStopsWhenRenameCannotBeConfirmedStopped() {
+	ctx := context.Background()
+	defer func(old time.Duration) { killedRenameGracePeriod = old }(killedRenameGracePeriod)
+	killedRenameGracePeriod = 100 * time.Millisecond
+	defer func(old func(context.Context, *gosql.Conn, string) error) { execKill = old }(execKill)
+	execKill = func(ctx context.Context, _ *gosql.Conn, _ string) error {
+		<-ctx.Done()
+		return ctx.Err()
+	}
+
+	_, err := suite.db.ExecContext(ctx, fmt.Sprintf("CREATE TABLE %s (id INT PRIMARY KEY, name VARCHAR(64))", getTestTableName()))
+	suite.Require().NoError(err)
+	_, err = suite.db.ExecContext(ctx, fmt.Sprintf("INSERT INTO %s VALUES (1, 'a')", getTestTableName()))
+	suite.Require().NoError(err)
+
+	connectionConfig, err := getTestConnectionConfig(ctx, suite.mysqlContainer)
+	suite.Require().NoError(err)
+	postponeFlagFile := filepath.Join(suite.T().TempDir(), "postpone.flag")
+	spy := &handoffOutcomeSpy{}
+
+	migrationContext := newTestMigrationContext()
+	migrationContext.ApplierConnectionConfig = connectionConfig
+	migrationContext.InspectorConnectionConfig = connectionConfig
+	migrationContext.SetConnectionConfig("innodb")
+	migrationContext.AllowSetupMetadataLockInstruments = true
+	migrationContext.AlterStatementOptions = "ADD COLUMN foobar varchar(255)"
+	migrationContext.CutOverLockTimeoutSeconds = 1
+	migrationContext.PostponeCutOverFlagFile = postponeFlagFile
+	migrationContext.Metrics = spy
+
+	done := make(chan error, 1)
+	go func() {
+		done <- NewMigrator(migrationContext, "0.0.0").Migrate()
+	}()
+
+	// Wait until the migration is ready to cut over, then read the ghost table until the
+	// migration ends.
+	suite.Require().Eventually(func() bool {
+		var tableName string
+		return base.FileExists(postponeFlagFile) &&
+			suite.db.QueryRowContext(ctx, "SHOW TABLES IN test LIKE '_testing_gho'").Scan(&tableName) == nil
+	}, 30*time.Second, 50*time.Millisecond, "migration never got ready to cut over")
+	reader, err := suite.db.Conn(ctx)
+	suite.Require().NoError(err)
+	defer reader.Close()
+	readerTx, err := reader.BeginTx(ctx, nil)
+	suite.Require().NoError(err)
+	defer func() { _ = readerTx.Rollback() }()
+	_, err = readerTx.ExecContext(ctx, "SELECT * FROM "+getTestGhostTableName())
+	suite.Require().NoError(err)
+
+	suite.Require().NoError(os.Remove(postponeFlagFile))
+	select {
+	case err := <-done:
+		suite.Require().ErrorIs(err, ErrCutOverRenameNotStopped)
+	case <-time.After(60 * time.Second):
+		suite.FailNow("migration did not stop")
+	}
+	// The first attempt that could not confirm the RENAME stopped was the last one.
+	outcomes := spy.Outcomes()
+	suite.Require().NotEmpty(outcomes)
+	suite.Require().Equal(len(outcomes)-1, slices.Index(outcomes, metrics.RenameHandoffKillTimedOut), "outcomes: %v", outcomes)
+	suite.Require().ErrorIs(migrationContext.GetAbortError(), ErrCutOverRenameNotStopped)
 }
 
 func (suite *MigratorTestSuite) TestRevertEmpty() {
