@@ -13,7 +13,6 @@ import (
 	"io"
 	"slices"
 	"strings"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1521,42 +1520,62 @@ func (suite *ApplierTestSuite) TestReserveAtomicCutOverConns() {
 	}
 }
 
-// While the original table is locked for cut-over, no heartbeats are written.
-func (suite *ApplierTestSuite) TestHeartbeatPausesDuringCutOverCriticalSection() {
+// keepIdleSessionAlive raises a session's idle timeout when it is shorter than needed, and
+// restores it; it leaves a longer one alone.
+func (suite *ApplierTestSuite) TestKeepIdleSessionAlive() {
 	ctx := context.Background()
-	_, err := suite.db.ExecContext(ctx, fmt.Sprintf("CREATE TABLE %s (id INT PRIMARY KEY)", getTestTableName()))
+	conn, err := suite.db.Conn(ctx)
 	suite.Require().NoError(err)
-
-	connectionConfig, err := getTestConnectionConfig(ctx, suite.mysqlContainer)
-	suite.Require().NoError(err)
-	migrationContext := newTestMigrationContext()
-	migrationContext.ApplierConnectionConfig = connectionConfig
-	migrationContext.SetConnectionConfig("innodb")
-	migrationContext.HeartbeatIntervalMilliseconds = 20
-	applier := NewApplier(migrationContext)
-	defer applier.Teardown()
-	suite.Require().NoError(applier.InitDBConnections())
-	suite.Require().NoError(applier.CreateChangelogTable())
-	defer func() { suite.Require().NoError(applier.DropChangelogTable()) }()
-
-	heartbeat := func() string {
-		var value string
-		err := suite.db.QueryRowContext(ctx, fmt.Sprintf("SELECT value FROM `%s`.`%s` WHERE hint = 'heartbeat'",
-			testMysqlDatabase, migrationContext.GetChangelogTableName())).Scan(&value)
-		if errors.Is(err, gosql.ErrNoRows) {
-			return ""
-		}
-		suite.Require().NoError(err)
-		return value
+	defer conn.Close()
+	waitTimeout := func() int64 {
+		var seconds int64
+		suite.Require().NoError(conn.QueryRowContext(ctx, "SELECT @@SESSION.wait_timeout").Scan(&seconds))
+		return seconds
 	}
 
-	atomic.StoreInt64(&migrationContext.InCutOverCriticalSectionFlag, 1)
-	go applier.InitiateHeartbeat()
-	time.Sleep(200 * time.Millisecond)
-	suite.Require().Empty(heartbeat(), "heartbeat written during the critical section")
+	_, err = conn.ExecContext(ctx, "SET SESSION wait_timeout = 1")
+	suite.Require().NoError(err)
+	restore, err := keepIdleSessionAlive(ctx, conn, 10)
+	suite.Require().NoError(err)
+	suite.Require().Equal(int64(10), waitTimeout())
+	restore(ctx)
+	suite.Require().Equal(int64(1), waitTimeout())
 
-	atomic.StoreInt64(&migrationContext.InCutOverCriticalSectionFlag, 0)
-	suite.Require().Eventually(func() bool { return heartbeat() != "" }, 5*time.Second, 20*time.Millisecond)
+	_, err = conn.ExecContext(ctx, "SET SESSION wait_timeout = 100")
+	suite.Require().NoError(err)
+	restore, err = keepIdleSessionAlive(ctx, conn, 10)
+	suite.Require().NoError(err)
+	suite.Require().Equal(int64(100), waitTimeout())
+	restore(ctx)
+	suite.Require().Equal(int64(100), waitTimeout())
+}
+
+// The reserved RENAME, check and kill sessions wait, idle, from before the table is locked
+// until they are used. A server with a short idle timeout must not close them meanwhile:
+// otherwise the RENAME and checks fail with source writes already blocked, and an aborted
+// attempt cannot kill the RENAME.
+func (suite *ApplierTestSuite) TestAtomicCutOverReservedSessionsSurviveShortServerIdleTimeout() {
+	ctx := context.Background()
+	var globalWaitTimeout int64
+	suite.Require().NoError(suite.db.QueryRowContext(ctx, "SELECT @@GLOBAL.wait_timeout").Scan(&globalWaitTimeout))
+	_, err := suite.db.ExecContext(ctx, "SET GLOBAL wait_timeout = 1")
+	suite.Require().NoError(err)
+	defer func() {
+		_, err := suite.db.ExecContext(ctx, fmt.Sprintf("SET GLOBAL wait_timeout = %d", globalWaitTimeout))
+		suite.Require().NoError(err)
+	}()
+
+	h := suite.lockForCutOver(10, nil)
+	// Longer than the server's idle timeout, as LOCK TABLES and the binlog drain can be.
+	time.Sleep(2 * time.Second)
+
+	h.startRename()
+	suite.Require().NoError(h.applier.ExpectProcess(ctx, h.conns.Checks, h.renameSessionId, "metadata lock", "rename", time.Second))
+	h.okToUnlockTable <- &AtomicCutOverRenameHandoff{Abort: true}
+	suite.Require().NoError(h.waitUnlocked())
+	suite.requireHandoffOutcome(h, metrics.RenameHandoffRenameKilled)
+	suite.requireSessionGone(h.renameSessionId)
+	suite.requireTablesNotSwapped()
 }
 
 // An aborted migration must neither keep the lock until the deadline nor release it to
