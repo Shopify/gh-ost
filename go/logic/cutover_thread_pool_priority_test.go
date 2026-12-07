@@ -14,46 +14,50 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-type cutOverPriorityLogger struct {
+type cutOverThreadPoolPriorityLogger struct {
 	base.Logger
 	messages []string
 }
 
-func (l *cutOverPriorityLogger) Infof(format string, args ...interface{}) {
+func (l *cutOverThreadPoolPriorityLogger) Infof(format string, args ...interface{}) {
 	l.messages = append(l.messages, fmt.Sprintf(format, args...))
 }
 
-type cutOverPriorityConnector struct {
+type cutOverThreadPoolPriorityConnector struct {
 	variables                    map[string]string
-	connections                  []*cutOverPriorityConn
+	connections                  []*cutOverThreadPoolPriorityConn
 	queryErr, setErr, restoreErr error
 	cancel                       context.CancelFunc
 	failAt                       int
 }
 
-func (c *cutOverPriorityConnector) Driver() driver.Driver { return cutOverPriorityDriver{} }
-func (c *cutOverPriorityConnector) Connect(context.Context) (driver.Conn, error) {
-	conn := &cutOverPriorityConn{owner: c, number: len(c.connections) + 1}
+func (c *cutOverThreadPoolPriorityConnector) Driver() driver.Driver {
+	return cutOverThreadPoolPriorityDriver{}
+}
+func (c *cutOverThreadPoolPriorityConnector) Connect(context.Context) (driver.Conn, error) {
+	conn := &cutOverThreadPoolPriorityConn{owner: c, number: len(c.connections) + 1}
 	c.connections = append(c.connections, conn)
 	return conn, nil
 }
 
-type cutOverPriorityDriver struct{}
+type cutOverThreadPoolPriorityDriver struct{}
 
-func (cutOverPriorityDriver) Open(string) (driver.Conn, error) { return nil, driver.ErrSkip }
+func (cutOverThreadPoolPriorityDriver) Open(string) (driver.Conn, error) { return nil, driver.ErrSkip }
 
-type cutOverPriorityConn struct {
-	owner      *cutOverPriorityConnector
+type cutOverThreadPoolPriorityConn struct {
+	owner      *cutOverThreadPoolPriorityConnector
 	statements []string
 	args       [][]driver.NamedValue
 	number     int
 	closed     bool
 }
 
-func (c *cutOverPriorityConn) Prepare(string) (driver.Stmt, error) { return nil, driver.ErrSkip }
-func (c *cutOverPriorityConn) Close() error                        { c.closed = true; return nil }
-func (c *cutOverPriorityConn) Begin() (driver.Tx, error)           { return nil, driver.ErrSkip }
-func (c *cutOverPriorityConn) ExecContext(_ context.Context, q string, args []driver.NamedValue) (driver.Result, error) {
+func (c *cutOverThreadPoolPriorityConn) Prepare(string) (driver.Stmt, error) {
+	return nil, driver.ErrSkip
+}
+func (c *cutOverThreadPoolPriorityConn) Close() error              { c.closed = true; return nil }
+func (c *cutOverThreadPoolPriorityConn) Begin() (driver.Tx, error) { return nil, driver.ErrSkip }
+func (c *cutOverThreadPoolPriorityConn) ExecContext(_ context.Context, q string, args []driver.NamedValue) (driver.Result, error) {
 	c.statements = append(c.statements, q)
 	c.args = append(c.args, args)
 	if len(args) > 0 {
@@ -67,29 +71,29 @@ func (c *cutOverPriorityConn) ExecContext(_ context.Context, q string, args []dr
 	}
 	return driver.RowsAffected(0), nil
 }
-func (c *cutOverPriorityConn) QueryContext(_ context.Context, q string, _ []driver.NamedValue) (driver.Rows, error) {
+func (c *cutOverThreadPoolPriorityConn) QueryContext(_ context.Context, q string, _ []driver.NamedValue) (driver.Rows, error) {
 	if strings.Contains(q, "@@session.wait_timeout") {
-		return &cutOverPriorityRows{columns: []string{"wait_timeout"}, values: [][]driver.Value{{int64(100)}}}, nil
+		return &cutOverThreadPoolPriorityRows{columns: []string{"wait_timeout"}, values: [][]driver.Value{{int64(100)}}}, nil
 	}
 	if c.number == c.owner.failAt && c.owner.queryErr != nil {
 		return nil, c.owner.queryErr
 	}
-	rows := &cutOverPriorityRows{columns: []string{"Variable_name", "Value"}}
+	rows := &cutOverThreadPoolPriorityRows{columns: []string{"Variable_name", "Value"}}
 	for k, v := range c.owner.variables {
 		rows.values = append(rows.values, []driver.Value{[]byte(k), []byte(v)})
 	}
 	return rows, nil
 }
 
-type cutOverPriorityRows struct {
+type cutOverThreadPoolPriorityRows struct {
 	columns []string
 	values  [][]driver.Value
 	index   int
 }
 
-func (r *cutOverPriorityRows) Columns() []string { return r.columns }
-func (*cutOverPriorityRows) Close() error        { return nil }
-func (r *cutOverPriorityRows) Next(dest []driver.Value) error {
+func (r *cutOverThreadPoolPriorityRows) Columns() []string { return r.columns }
+func (*cutOverThreadPoolPriorityRows) Close() error        { return nil }
+func (r *cutOverThreadPoolPriorityRows) Next(dest []driver.Value) error {
 	if r.index == len(r.values) {
 		return io.EOF
 	}
@@ -111,7 +115,7 @@ func TestCutOverThreadPoolPriorityAndRestoration(t *testing.T) {
 		{"already statements", "pool-of-threads", "statements", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			connector := &cutOverPriorityConnector{variables: map[string]string{"thread_handling": tc.handling}}
+			connector := &cutOverThreadPoolPriorityConnector{variables: map[string]string{"thread_handling": tc.handling}}
 			if tc.mode != "" {
 				connector.variables["thread_pool_high_prio_mode"] = tc.mode
 			}
@@ -121,7 +125,7 @@ func TestCutOverThreadPoolPriorityAndRestoration(t *testing.T) {
 			db.SetMaxIdleConns(3)
 			apl := NewApplier(newTestMigrationContext())
 			apl.cutOverDB = db
-			logger := &cutOverPriorityLogger{Logger: apl.migrationContext.Log}
+			logger := &cutOverThreadPoolPriorityLogger{Logger: apl.migrationContext.Log}
 			apl.migrationContext.Log = logger
 			for attempt := 0; attempt < 2; attempt++ {
 				conns, err := apl.ReserveAtomicCutOverConns(context.Background())
@@ -155,11 +159,11 @@ func TestCutOverThreadPoolPriorityAndRestoration(t *testing.T) {
 	}
 }
 
-func TestCutOverPriorityErrors(t *testing.T) {
+func TestCutOverThreadPoolPriorityErrors(t *testing.T) {
 	sentinel := errors.New("priority setup failed")
 	for _, failure := range []string{"query", "set", "restore"} {
 		t.Run(failure, func(t *testing.T) {
-			connector := &cutOverPriorityConnector{
+			connector := &cutOverThreadPoolPriorityConnector{
 				variables: map[string]string{"thread_handling": "pool-of-threads", "thread_pool_high_prio_mode": "transactions"},
 				failAt:    2,
 			}
@@ -175,7 +179,7 @@ func TestCutOverPriorityErrors(t *testing.T) {
 			defer db.Close()
 			apl := NewApplier(newTestMigrationContext())
 			apl.cutOverDB = db
-			logger := &cutOverPriorityLogger{Logger: apl.migrationContext.Log}
+			logger := &cutOverThreadPoolPriorityLogger{Logger: apl.migrationContext.Log}
 			apl.migrationContext.Log = logger
 
 			conns, err := apl.ReserveAtomicCutOverConns(context.Background())
@@ -203,10 +207,10 @@ func TestCutOverPriorityErrors(t *testing.T) {
 	}
 }
 
-func TestCutOverPriorityRestoredAfterReservationCancellation(t *testing.T) {
+func TestCutOverThreadPoolPriorityRestoredAfterReservationCancellation(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	connector := &cutOverPriorityConnector{
+	connector := &cutOverThreadPoolPriorityConnector{
 		variables: map[string]string{"thread_handling": "pool-of-threads", "thread_pool_high_prio_mode": "none"},
 		failAt:    2,
 		cancel:    cancel,

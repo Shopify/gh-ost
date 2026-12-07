@@ -1826,7 +1826,7 @@ func (apl *Applier) ReserveAtomicCutOverConns(ctx context.Context) (*AtomicCutOv
 			_ = conn.Close()
 			continue
 		}
-		restore, err = apl.prepareCutOverPriority(ctx, conn, restore)
+		restore, err = apl.prepareCutOverThreadPoolPriority(ctx, conn, restore)
 		if err != nil {
 			_ = conn.Close()
 			conns.release(ctx)
@@ -2227,7 +2227,7 @@ func (apl *Applier) reserveKillConn() (conn *gosql.Conn, restore func(context.Co
 			_ = conn.Close()
 			continue
 		}
-		restore, err = apl.prepareCutOverPriority(ctx, conn, restore)
+		restore, err = apl.prepareCutOverThreadPoolPriority(ctx, conn, restore)
 		if err != nil {
 			_ = conn.Close()
 			return nil, nil, fmt.Errorf("failed to configure cut-over kill connection priority: %w", err)

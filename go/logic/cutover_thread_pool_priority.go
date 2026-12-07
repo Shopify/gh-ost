@@ -8,8 +8,8 @@ import (
 	"strings"
 )
 
-// prepareCutOverPriority adds priority restoration to the reserved session's cleanup.
-func (apl *Applier) prepareCutOverPriority(ctx context.Context, conn *gosql.Conn, restoreIdleTimeout func(context.Context)) (func(context.Context), error) {
+// prepareCutOverThreadPoolPriority adds thread pool priority restoration to the reserved session's cleanup.
+func (apl *Applier) prepareCutOverThreadPoolPriority(ctx context.Context, conn *gosql.Conn, restoreIdleTimeout func(context.Context)) (func(context.Context), error) {
 	restorePriority, err := apl.setCutOverThreadPoolPriority(ctx, conn)
 	if err != nil {
 		// A failed SET may have reached the server.
