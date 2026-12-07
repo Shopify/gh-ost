@@ -395,7 +395,7 @@ By default `gh-ost` verifies no foreign keys exist on the migrated table. On ser
 
 ### skip-metadata-lock-check
 
-By default `gh-ost` performs a check before the cut-over to ensure the rename session holds the exclusive metadata lock on the table. The check needs `SELECT` on `performance_schema.metadata_locks` and `performance_schema.threads`; `gh-ost` verifies this before copying rows, and bails out otherwise. In case `performance_schema.metadata_locks` cannot be enabled on your setup, or cannot be read, this check can be skipped with `--skip-metadata-lock-check`.
+By default `gh-ost` performs a check before the cut-over to ensure the rename session holds the exclusive metadata lock on the table. With the default atomic cut-over, the check needs `SELECT` on `performance_schema.metadata_locks` and `performance_schema.threads`; `gh-ost` verifies this before copying rows, and bails out otherwise. In case `performance_schema.metadata_locks` cannot be enabled on your setup, or cannot be read, this check can be skipped with `--skip-metadata-lock-check`.
 :warning: Disabling this check involves the small chance of data loss in case a session accesses the ghost table during cut-over. See https://github.com/github/gh-ost/pull/1536 for details.
 
 See also: [`allow-setup-metadata-lock-instruments`](#allow-setup-metadata-lock-instruments)

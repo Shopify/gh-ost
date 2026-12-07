@@ -1519,10 +1519,11 @@ func (suite *MigratorTestSuite) TestCutOverStopsWhenRenameCannotBeConfirmedStopp
 	suite.Require().ErrorIs(migrationContext.GetAbortError(), ErrCutOverRenameNotStopped)
 }
 
-// An applier account for which the metadata lock instrument shows as enabled, but which
-// cannot read performance_schema.threads, would fail the metadata lock check at every
-// cut-over attempt. The migration must bail out before copying rows instead.
-func (suite *MigratorTestSuite) TestMigrateBailsOutWhenMetadataLockCheckCannotRun() {
+// newMigrationWithoutThreadsAccess creates the test table, with one row, and returns a
+// migration context that connects as a user for which the metadata lock instrument shows as
+// enabled, but which cannot read performance_schema.threads, and so cannot run the atomic
+// cut-over's metadata lock check.
+func (suite *MigratorTestSuite) newMigrationWithoutThreadsAccess() *base.MigrationContext {
 	ctx := context.Background()
 	_, err := suite.db.ExecContext(ctx, fmt.Sprintf("CREATE TABLE %s (id INT PRIMARY KEY, name VARCHAR(64))", getTestTableName()))
 	suite.Require().NoError(err)
@@ -1545,17 +1546,41 @@ func (suite *MigratorTestSuite) TestMigrateBailsOutWhenMetadataLockCheckCannotRu
 	migrationContext.InspectorConnectionConfig = connectionConfig
 	migrationContext.SetConnectionConfig("innodb")
 	migrationContext.AlterStatementOptions = "ADD COLUMN foobar varchar(255)"
+	return migrationContext
+}
+
+// An atomic cut-over by an account that cannot run its metadata lock check would fail at
+// every attempt. The migration must bail out before copying rows instead.
+func (suite *MigratorTestSuite) TestMigrateBailsOutWhenMetadataLockCheckCannotRun() {
+	migrationContext := suite.newMigrationWithoutThreadsAccess()
 	// Were the check missing, every cut-over attempt would fail: give up soon.
 	migrationContext.SetDefaultNumRetries(2)
 
-	err = NewMigrator(migrationContext, "0.0.0").Migrate()
+	err := NewMigrator(migrationContext, "0.0.0").Migrate()
 	suite.Require().ErrorContains(err, "the metadata lock check cannot run")
 	suite.Require().True(isAccessDeniedError(err), "%v", err)
 
 	// No row was copied.
 	var count int
-	suite.Require().NoError(suite.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM "+getTestGhostTableName()).Scan(&count))
+	suite.Require().NoError(suite.db.QueryRow("SELECT COUNT(*) FROM " + getTestGhostTableName()).Scan(&count))
 	suite.Require().Zero(count)
+}
+
+// The two-step cut-over runs no metadata lock check, so it does not need the privileges for
+// it.
+func (suite *MigratorTestSuite) TestMigrateTwoStepDoesNotNeedMetadataLockAccess() {
+	migrationContext := suite.newMigrationWithoutThreadsAccess()
+	migrationContext.CutOverType = base.CutOverTwoStep
+	migrationContext.SetDefaultNumRetries(2)
+
+	suite.Require().NoError(NewMigrator(migrationContext, "0.0.0").Migrate())
+
+	var tableName, createTableSQL string
+	suite.Require().NoError(suite.db.QueryRow("SHOW CREATE TABLE "+getTestTableName()).Scan(&tableName, &createTableSQL))
+	suite.Require().Contains(createTableSQL, "foobar")
+	var count int
+	suite.Require().NoError(suite.db.QueryRow("SELECT COUNT(*) FROM " + getTestTableName()).Scan(&count))
+	suite.Require().Equal(1, count)
 }
 
 func (suite *MigratorTestSuite) TestRevertEmpty() {
