@@ -50,6 +50,10 @@ var (
 	// milliseconds of the magic table being dropped, and doubles up to the maximum.
 	renameMetadataLockMinPollInterval = 10 * time.Millisecond
 	renameMetadataLockMaxPollInterval = 50 * time.Millisecond
+	// processListScanMinPollInterval and processListScanMaxPollInterval bound the pause between
+	// two checks that scan information_schema.processlist; see processListScanPause.
+	processListScanMinPollInterval = 100 * time.Millisecond
+	processListScanMaxPollInterval = time.Second
 	// renameMetadataLockQueryTimeout caps a single performance_schema check, so that one
 	// slow query on an overloaded server cannot keep the original table locked for long.
 	renameMetadataLockQueryTimeout = 500 * time.Millisecond
@@ -218,6 +222,12 @@ type Applier struct {
 	// killDB is the pool that the cut-over lock session reserves its kill connection from;
 	// see reserveKillConn.
 	killDB *gosql.DB
+
+	// processListFromThreads is whether ExpectProcess can use performance_schema.threads, and
+	// processListIndexed whether it looks sessions up there by an index; see
+	// DetectProcessListSource.
+	processListFromThreads atomic.Bool
+	processListIndexed     atomic.Bool
 }
 
 func NewApplier(migrationContext *base.MigrationContext) *Applier {
@@ -906,6 +916,67 @@ func (apl *Applier) StateMetadataLockInstrument() error {
 	return nil
 }
 
+// DetectProcessListSource checks whether this account can read performance_schema.threads,
+// which ExpectProcess then uses to look sessions up by id. That needs performance_schema to be
+// on and SELECT on the table, but no instrument: it does not depend on the metadata lock
+// instrument, nor on --skip-metadata-lock-check. Otherwise ExpectProcess falls back to
+// information_schema.processlist.
+//
+// It also checks whether that lookup uses the PROCESSLIST_ID index: MySQL 5.7, and MariaDB,
+// have no indexes on performance_schema tables, so there every lookup reads the whole table.
+// That still takes no lock that logins need, unlike information_schema.processlist, but it
+// is paced and budgeted like a scan (see expectProcessTimeout and processListScanPause).
+func (apl *Applier) DetectProcessListSource() {
+	query := `select /*+ MAX_EXECUTION_TIME(300) */ /* gh-ost */ 1 from performance_schema.threads where processlist_id = connection_id()`
+	var found int
+	// With performance_schema off, the table is empty and no row is found.
+	err := apl.db.QueryRow(query).Scan(&found)
+	apl.processListFromThreads.Store(err == nil)
+	if err != nil {
+		apl.processListIndexed.Store(false)
+		apl.migrationContext.Log.Infof("Cannot look sessions up in performance_schema.threads (%v); cut-over will read information_schema.processlist instead", err)
+		return
+	}
+	indexed := false
+	explain := `explain select /* gh-ost */ 1 from performance_schema.threads where processlist_id = connection_id()`
+	if err := sqlutils.QueryRowsMap(apl.db, explain, func(m sqlutils.RowMap) error {
+		indexed = m.GetString("key") != ""
+		return nil
+	}); err != nil {
+		apl.migrationContext.Log.Infof("Cannot tell whether performance_schema.threads is indexed (%v); treating it as unindexed", err)
+	}
+	apl.processListIndexed.Store(indexed)
+	apl.migrationContext.Log.Infof("Cut-over will look sessions up in performance_schema.threads (indexed: %t)", indexed)
+}
+
+// processListLookupIndexed reports whether ExpectProcess looks sessions up by an index, rather
+// than reading through all of them.
+func (apl *Applier) processListLookupIndexed() bool {
+	return apl.processListFromThreads.Load() && apl.processListIndexed.Load()
+}
+
+// expectProcessTimeout caps one ExpectProcess check, made with untilDeadline left to wait. An
+// indexed lookup in performance_schema.threads is cheap, so a slow check is cut short and
+// retried. Otherwise the check reads through every connection, which takes time that grows with
+// their number: a check cut short would only be restarted, and might never finish, so it gets
+// the time left until the deadline instead.
+func (apl *Applier) expectProcessTimeout(untilDeadline time.Duration) time.Duration {
+	if apl.processListLookupIndexed() {
+		return renameMetadataLockQueryTimeout
+	}
+	return max(renameMetadataLockQueryTimeout, untilDeadline)
+}
+
+// processListScanPause returns how long to pause after a process-list check that read through
+// every connection, and took scanDuration, before checking again. Such a scan takes time that
+// grows with the number of connections; on information_schema.processlist, it also holds the
+// server's thread-list lock, which logins need. Pausing ten times as long keeps the scans
+// running about a tenth of the time at most, while the pause stays within
+// processListScanMinPollInterval and processListScanMaxPollInterval.
+func processListScanPause(scanDuration time.Duration) time.Duration {
+	return min(max(10*scanDuration, processListScanMinPollInterval), processListScanMaxPollInterval)
+}
+
 // dropTriggers drop the triggers on the applied host
 func (apl *Applier) DropTriggersFromGhost() error {
 	if len(apl.migrationContext.Triggers) > 0 {
@@ -1575,29 +1646,35 @@ func (apl *Applier) ExpectUsedLock(sessionId int64) error {
 	return nil
 }
 
-// ExpectProcess expects a process to show up in `SHOW PROCESSLIST` that has given characteristics
-func (apl *Applier) ExpectProcess(sessionId int64, stateHint, infoHint string) error {
-	found := false
+// ExpectProcess expects the given session to show up in the process list, in a state and
+// running a statement that contain the given hints. The check is bounded by timeout.
+//
+// When this account can read performance_schema.threads (see DetectProcessListSource), it
+// looks the session up there by processlist_id, which is indexed from MySQL 8.0 on. Otherwise
+// it reads information_schema.processlist, which builds a row for every connection while
+// holding the server's thread-list lock: slow with thousands of connections, and it holds up
+// new logins meanwhile.
+func (apl *Applier) ExpectProcess(ctx context.Context, sessionId int64, stateHint, infoHint string, timeout time.Duration) error {
+	ctx, cancel, serverTimeoutMillis := checkQueryLimits(ctx, timeout)
+	defer cancel()
 	query := `
-		select /* gh-ost */ id
-		from
-			information_schema.processlist
-		where
-			id != connection_id()
-			and ? in (0, id)
-			and state like concat('%', ?, '%')
-			and info like concat('%', ?, '%')`
-	err := sqlutils.QueryRowsMap(apl.db, query, func(m sqlutils.RowMap) error {
-		found = true
-		return nil
-	}, sessionId, stateHint, infoHint)
-	if err != nil {
-		return err
+		select /*+ MAX_EXECUTION_TIME(%d) */ /* gh-ost */ 1
+			from information_schema.processlist
+			where id = ? and state like concat('%%', ?, '%%') and info like concat('%%', ?, '%%')
+			limit 1`
+	if apl.processListFromThreads.Load() {
+		query = `
+		select /*+ MAX_EXECUTION_TIME(%d) */ /* gh-ost */ 1
+			from performance_schema.threads
+			where processlist_id = ? and processlist_state like concat('%%', ?, '%%') and processlist_info like concat('%%', ?, '%%')
+			limit 1`
 	}
-	if !found {
-		return fmt.Errorf("cannot find process. Hints: %s, %s", stateHint, infoHint)
+	var found int
+	err := apl.db.QueryRowContext(ctx, fmt.Sprintf(query, serverTimeoutMillis), sessionId, stateHint, infoHint).Scan(&found)
+	if errors.Is(err, gosql.ErrNoRows) {
+		return fmt.Errorf("cannot find process %d. Hints: %s, %s", sessionId, stateHint, infoHint)
 	}
-	return nil
+	return err
 }
 
 // DropAtomicCutOverSentryTableIfExists checks if the "old" table name
@@ -1775,12 +1852,15 @@ func (apl *Applier) AtomicCutOverMagicLock(sessionIdChan chan int64, tableLocked
 	// Make sure the RENAME, not queued DML, gets the original table once it is unlocked.
 	var handoffOutcome string
 	var handoffDuration time.Duration
-	if rename.SessionId() > 0 && apl.migrationContext.IsOpenMetadataLockInstruments && !apl.migrationContext.SkipMetadataLockCheck {
+	if rename.SessionId() > 0 {
 		handoffStartTime := time.Now()
-		if handoff == nil || handoff.Abort {
+		switch {
+		case handoff == nil || handoff.Abort:
+			// Killing needs no metadata lock instrumentation, nor performance_schema at all, so
+			// this holds with --skip-metadata-lock-check too.
 			apl.migrationContext.Log.Infof("Cut-over attempt aborted; making sure rename session %d cannot run before releasing the lock", rename.SessionId())
 			handoffOutcome = apl.killRenameSession(killConn, rename)
-		} else {
+		case apl.migrationContext.IsOpenMetadataLockInstruments && !apl.migrationContext.SkipMetadataLockCheck:
 			handoffOutcome = apl.handOverLockToRename(killConn, rename, handoff.Deadline)
 		}
 		handoffDuration = time.Since(handoffStartTime)
@@ -2298,10 +2378,20 @@ func (apl *Applier) Teardown() {
 	atomic.StoreInt64(&apl.finishedMigrating, 1)
 }
 
-// ExpectMetadataLock expects the given session to be waiting for an exclusive metadata lock
-// on the original table. The check is bounded by timeout, both client side and server side.
-func (apl *Applier) ExpectMetadataLock(ctx context.Context, sessionId int64, timeout time.Duration) error {
+// checkQueryLimits bounds a check query by timeout. It returns a context with that deadline,
+// and a slightly shorter server-side limit, in milliseconds, for MAX_EXECUTION_TIME. The
+// server then usually gives up first: it returns an error and the connection stays usable.
+// When the context gives up first, the driver discards the connection, and opening a new one
+// can be slow on an overloaded server.
+func checkQueryLimits(ctx context.Context, timeout time.Duration) (context.Context, context.CancelFunc, int64) {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
+	return ctx, cancel, max((timeout * 4 / 5).Milliseconds(), 1)
+}
+
+// ExpectMetadataLock expects the given session to be waiting for an exclusive metadata lock
+// on the original table. The check is bounded by timeout.
+func (apl *Applier) ExpectMetadataLock(ctx context.Context, sessionId int64, timeout time.Duration) error {
+	ctx, cancel, serverTimeoutMillis := checkQueryLimits(ctx, timeout)
 	defer cancel()
 	query := fmt.Sprintf(`
 		select /*+ MAX_EXECUTION_TIME(%d) */ /* gh-ost */ m.owner_thread_id
@@ -2311,7 +2401,7 @@ func (apl *Applier) ExpectMetadataLock(ctx context.Context, sessionId int64, tim
 			and m.lock_type = 'EXCLUSIVE' and m.lock_status = 'PENDING'
 			and t.processlist_id = ?
 			limit 1
-	`, max(timeout.Milliseconds(), 1))
+	`, serverTimeoutMillis)
 	var ownerThreadId int64
 	err := apl.db.QueryRowContext(ctx, query, apl.migrationContext.DatabaseName, apl.migrationContext.OriginalTableName, sessionId).Scan(&ownerThreadId)
 	if errors.Is(err, gosql.ErrNoRows) {

@@ -783,6 +783,7 @@ func (suite *ApplierTestSuite) lockForCutOver(lockTimeoutSeconds int64, configur
 	suite.Require().NoError(applier.InitDBConnections())
 	suite.Require().NoError(applier.StateMetadataLockInstrument())
 	suite.Require().True(migrationContext.IsOpenMetadataLockInstruments)
+	applier.DetectProcessListSource()
 
 	h := &atomicCutOverTestHarness{
 		suite:           suite,
@@ -811,7 +812,7 @@ func (h *atomicCutOverTestHarness) startRename() {
 	}()
 	h.renameSessionId = <-renameSessionIdChan
 	h.suite.Require().Eventually(func() bool {
-		return h.applier.ExpectProcess(h.renameSessionId, "metadata lock", "rename") == nil
+		return h.applier.ExpectProcess(context.Background(), h.renameSessionId, "metadata lock", "rename", time.Second) == nil
 	}, 5*time.Second, 10*time.Millisecond, "RENAME never blocked")
 }
 
@@ -994,6 +995,244 @@ func (suite *ApplierTestSuite) TestAtomicCutOverKillsRenameOnAbort() {
 	suite.requireSessionGone(h.renameSessionId)
 	suite.Require().Error(h.waitRenamed(time.Second))
 	suite.requireTablesNotSwapped()
+}
+
+// The table is locked while the migrator waits for the RENAME to block, so it must notice
+// within milliseconds rather than on a one-second retry, and give up at the deadline.
+func (suite *ApplierTestSuite) TestWaitForRenameToBlockChecksOften() {
+	ctx := context.Background()
+	h := suite.lockForCutOver(5, nil)
+	migrator := NewMigrator(h.applier.migrationContext, "0.0.0")
+	migrator.applier = h.applier
+
+	// A session that starts waiting on the locked table 200ms after the wait begins stands
+	// in for a RENAME that takes a moment to get going.
+	blocked, err := suite.db.Conn(ctx)
+	suite.Require().NoError(err)
+	defer blocked.Close()
+	var blockedSessionId int64
+	suite.Require().NoError(blocked.QueryRowContext(ctx, "SELECT CONNECTION_ID()").Scan(&blockedSessionId))
+	blockedDone := make(chan error, 1)
+	go func() {
+		time.Sleep(200 * time.Millisecond)
+		_, err := blocked.ExecContext(ctx, "SELECT /* rename */ * FROM "+getTestTableName())
+		blockedDone <- err
+	}()
+
+	start := time.Now()
+	suite.Require().NoError(migrator.waitForRenameToBlock(newAtomicCutOverRename(), blockedSessionId, time.Now().Add(5*time.Second)))
+	suite.Require().GreaterOrEqual(time.Since(start), 200*time.Millisecond)
+	suite.Require().Less(time.Since(start), 500*time.Millisecond)
+
+	// A session that never blocks: the wait gives up at the deadline.
+	idle, err := suite.db.Conn(ctx)
+	suite.Require().NoError(err)
+	defer idle.Close()
+	var idleSessionId int64
+	suite.Require().NoError(idle.QueryRowContext(ctx, "SELECT CONNECTION_ID()").Scan(&idleSessionId))
+	start = time.Now()
+	suite.Require().Error(migrator.waitForRenameToBlock(newAtomicCutOverRename(), idleSessionId, time.Now().Add(200*time.Millisecond)))
+	suite.Require().GreaterOrEqual(time.Since(start), 200*time.Millisecond)
+	suite.Require().Less(time.Since(start), time.Second)
+
+	// No RENAME was issued, so the lock is released right away.
+	h.okToUnlockTable <- &AtomicCutOverRenameHandoff{Abort: true}
+	suite.Require().NoError(h.waitUnlocked())
+	suite.Require().NoError(<-blockedDone)
+}
+
+// Without performance_schema.threads, every check scans information_schema.processlist, which
+// holds a lock that logins also need. Checks must then come at the pace of the scans, not
+// every few milliseconds, even when the RENAME takes a while to get going.
+func (suite *ApplierTestSuite) TestWaitForRenameToBlockPacesProcessListScans() {
+	suite.requireProcessListChecksPaced(false)
+}
+
+// On MySQL 5.7, performance_schema.threads has no index, so each check reads through every
+// connection. It is still preferred, as it takes no lock that logins need, but checks must come
+// at the pace of the scans, as on information_schema.processlist.
+func (suite *ApplierTestSuite) TestWaitForRenameToBlockPacesUnindexedThreadsLookups() {
+	suite.requireProcessListChecksPaced(true)
+}
+
+// requireProcessListChecksPaced checks that waiting for a RENAME that takes a second to get
+// going makes no more checks than scans allow, with checks on performance_schema.threads
+// without an index if fromThreads, or on information_schema.processlist otherwise.
+func (suite *ApplierTestSuite) requireProcessListChecksPaced(fromThreads bool) {
+	ctx := context.Background()
+	h := suite.lockForCutOver(5, nil)
+	h.applier.processListFromThreads.Store(fromThreads)
+	h.applier.processListIndexed.Store(false)
+	migrator := NewMigrator(h.applier.migrationContext, "0.0.0")
+	migrator.applier = h.applier
+
+	// The checks, as counted by the server: both queries name processlist columns.
+	scans := func() int64 {
+		var count gosql.NullInt64
+		suite.Require().NoError(suite.db.QueryRowContext(ctx, `SELECT SUM(count_star) FROM performance_schema.events_statements_summary_by_digest
+			WHERE digest_text LIKE '%processlist%' AND digest_text NOT LIKE '%events_statements_summary_by_digest%'`).Scan(&count))
+		return count.Int64
+	}
+
+	// A session that starts waiting on the locked table a second after the wait begins stands
+	// in for a RENAME whose session id was published long before the RENAME itself was sent.
+	blocked, err := suite.db.Conn(ctx)
+	suite.Require().NoError(err)
+	defer blocked.Close()
+	var blockedSessionId int64
+	suite.Require().NoError(blocked.QueryRowContext(ctx, "SELECT CONNECTION_ID()").Scan(&blockedSessionId))
+	blockedDone := make(chan error, 1)
+	go func() {
+		time.Sleep(time.Second)
+		_, err := blocked.ExecContext(ctx, "SELECT /* rename */ * FROM "+getTestTableName())
+		blockedDone <- err
+	}()
+
+	scansBefore := scans()
+	start := time.Now()
+	waitErr := migrator.waitForRenameToBlock(newAtomicCutOverRename(), blockedSessionId, time.Now().Add(5*time.Second))
+	elapsed := time.Since(start)
+	scansDuringWait := scans() - scansBefore
+
+	h.okToUnlockTable <- &AtomicCutOverRenameHandoff{Abort: true}
+	suite.Require().NoError(h.waitUnlocked())
+	suite.Require().NoError(<-blockedDone)
+
+	suite.Require().NoError(waitErr)
+	suite.Require().GreaterOrEqual(elapsed, time.Second)
+	suite.Require().Less(elapsed, time.Second+processListScanMaxPollInterval+500*time.Millisecond)
+	// Checks every 10–50 ms would make about 20 scans in that second; at least 100 ms apart,
+	// it takes at most about 10.
+	suite.Require().GreaterOrEqual(scansDuringWait, int64(2))
+	suite.Require().LessOrEqual(scansDuringWait, int64(13), "scans: %d in %s", scansDuringWait, elapsed)
+}
+
+// A scan pauses ten times its duration, within bounds.
+func (suite *ApplierTestSuite) TestProcessListScanPause() {
+	suite.Require().Equal(processListScanMinPollInterval, processListScanPause(0))
+	suite.Require().Equal(processListScanMinPollInterval, processListScanPause(time.Millisecond))
+	suite.Require().Equal(300*time.Millisecond, processListScanPause(30*time.Millisecond))
+	suite.Require().Equal(processListScanMaxPollInterval, processListScanPause(200*time.Millisecond))
+}
+
+// performance_schema.threads is used whenever this account can read it, whatever the state of
+// the metadata lock instrument; information_schema.processlist only when it cannot.
+func (suite *ApplierTestSuite) TestDetectProcessListSource() {
+	ctx := context.Background()
+	newApplier := func(user, password string) *Applier {
+		connectionConfig, err := getTestConnectionConfig(ctx, suite.mysqlContainer)
+		suite.Require().NoError(err)
+		if user != "" {
+			connectionConfig.User = user
+			connectionConfig.Password = password
+		}
+		migrationContext := newTestMigrationContext()
+		migrationContext.ApplierConnectionConfig = connectionConfig
+		migrationContext.SetConnectionConfig("innodb")
+		applier := NewApplier(migrationContext)
+		suite.T().Cleanup(applier.Teardown)
+		suite.Require().NoError(applier.InitDBConnections())
+		return applier
+	}
+	_, err := suite.db.ExecContext(ctx, fmt.Sprintf("CREATE TABLE %s (id INT PRIMARY KEY)", getTestTableName()))
+	suite.Require().NoError(err)
+
+	applier := newApplier("", "")
+	applier.DetectProcessListSource()
+	suite.Require().True(applier.processListFromThreads.Load())
+	// MySQL 8.0 indexes performance_schema.threads by processlist_id; 5.7 does not.
+	suite.Require().True(applier.processListIndexed.Load())
+
+	// With the metadata lock instrument disabled, as with --skip-metadata-lock-check.
+	_, err = suite.db.ExecContext(ctx, "UPDATE performance_schema.setup_instruments SET ENABLED = 'NO', TIMED = 'NO' WHERE NAME = 'wait/lock/metadata/sql/mdl'")
+	suite.Require().NoError(err)
+	defer func() {
+		_, err := suite.db.ExecContext(ctx, "UPDATE performance_schema.setup_instruments SET ENABLED = 'YES', TIMED = 'YES' WHERE NAME = 'wait/lock/metadata/sql/mdl'")
+		suite.Require().NoError(err)
+	}()
+	suite.Require().NoError(applier.StateMetadataLockInstrument())
+	suite.Require().False(applier.migrationContext.IsOpenMetadataLockInstruments)
+	applier.DetectProcessListSource()
+	suite.Require().True(applier.processListFromThreads.Load())
+	suite.Require().True(applier.processListIndexed.Load())
+
+	// An account that may read setup_instruments, but not threads.
+	const user, password = "gh-ost-no-threads", "no-threads-password"
+	for _, query := range []string{
+		fmt.Sprintf("CREATE USER '%s'@'%%' IDENTIFIED BY '%s'", user, password),
+		fmt.Sprintf("GRANT ALL ON `%s`.* TO '%s'@'%%'", testMysqlDatabase, user),
+		fmt.Sprintf("GRANT SELECT ON performance_schema.setup_instruments TO '%s'@'%%'", user),
+	} {
+		_, err := suite.db.ExecContext(ctx, query)
+		suite.Require().NoError(err)
+	}
+	defer func() {
+		_, err := suite.db.ExecContext(ctx, fmt.Sprintf("DROP USER '%s'@'%%'", user))
+		suite.Require().NoError(err)
+	}()
+	restricted := newApplier(user, password)
+	restricted.DetectProcessListSource()
+	suite.Require().False(restricted.processListFromThreads.Load())
+	suite.Require().False(restricted.processListLookupIndexed())
+}
+
+// An indexed performance_schema.threads lookup is cheap: it is cut short and retried. A check
+// that reads through every connection, on information_schema.processlist or on threads
+// without an index, gets the time left until the deadline, so that a slow scan is not
+// restarted over and over.
+func (suite *ApplierTestSuite) TestExpectProcessTimeout() {
+	applier := NewApplier(newTestMigrationContext())
+	for _, source := range []struct {
+		fromThreads, indexed bool
+		want                 time.Duration
+	}{
+		{fromThreads: true, indexed: true, want: renameMetadataLockQueryTimeout},
+		{fromThreads: true, indexed: false, want: 3 * time.Second},
+		{fromThreads: false, indexed: false, want: 3 * time.Second},
+	} {
+		applier.processListFromThreads.Store(source.fromThreads)
+		applier.processListIndexed.Store(source.indexed)
+		suite.Require().Equal(source.want, applier.expectProcessTimeout(3*time.Second), "%+v", source)
+		suite.Require().Equal(renameMetadataLockQueryTimeout, applier.expectProcessTimeout(10*time.Millisecond), "%+v", source)
+	}
+}
+
+// Without metadata lock checks, e.g. with --skip-metadata-lock-check or without the
+// instrument, an aborted attempt must still kill the RENAME before releasing the lock:
+// otherwise it can swap the tables after writes resume.
+func (suite *ApplierTestSuite) TestAtomicCutOverKillsRenameOnAbortWithoutMetadataLockCheck() {
+	h := suite.lockForCutOver(5, func(migrationContext *base.MigrationContext) {
+		migrationContext.SkipMetadataLockCheck = true
+	})
+	h.applier.migrationContext.IsOpenMetadataLockInstruments = false
+	h.startRename()
+
+	h.okToUnlockTable <- &AtomicCutOverRenameHandoff{Abort: true}
+	suite.Require().NoError(h.waitUnlocked())
+	suite.requireHandoffOutcome(h, metrics.RenameHandoffRenameKilled)
+	suite.requireSessionGone(h.renameSessionId)
+	suite.Require().Error(h.waitRenamed(time.Second))
+	suite.requireTablesNotSwapped()
+}
+
+// ExpectProcess finds the blocked RENAME both through performance_schema.threads and,
+// when that cannot be read, through information_schema.processlist.
+func (suite *ApplierTestSuite) TestExpectProcess() {
+	ctx := context.Background()
+	h := suite.startAtomicCutOver(5)
+	suite.Require().True(h.applier.processListFromThreads.Load())
+
+	for _, performanceSchema := range []bool{true, false} {
+		h.applier.processListFromThreads.Store(performanceSchema)
+		suite.Require().NoError(h.applier.ExpectProcess(ctx, h.renameSessionId, "metadata lock", "rename", time.Second), "performance_schema: %v", performanceSchema)
+		suite.Require().Error(h.applier.ExpectProcess(ctx, h.renameSessionId, "metadata lock", "no such statement", time.Second), "performance_schema: %v", performanceSchema)
+		suite.Require().Error(h.applier.ExpectProcess(ctx, h.renameSessionId+1000, "metadata lock", "rename", time.Second), "performance_schema: %v", performanceSchema)
+	}
+	h.applier.processListFromThreads.Store(true)
+
+	h.okToUnlockTable <- &AtomicCutOverRenameHandoff{Deadline: time.Now().Add(5 * time.Second)}
+	suite.Require().NoError(h.waitUnlocked())
+	suite.Require().NoError(h.waitRenamed(5 * time.Second))
 }
 
 // The RENAME can hit its lock_wait_timeout while gh-ost is still busy, e.g. on an
