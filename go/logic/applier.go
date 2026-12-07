@@ -338,6 +338,9 @@ type Applier struct {
 	dmlUpdateQueryBuilder        *sql.DMLUpdateQueryBuilder
 	checkpointInsertQueryBuilder *sql.CheckpointInsertQueryBuilder
 
+	// Test-only hooks must be installed before the migration starts.
+	singleSessionHooks *singleSessionApplierHooks
+
 	migrationLockConn *gosql.Conn
 	migrationLockDB   *gosql.DB
 	migrationLockName string
@@ -1143,7 +1146,7 @@ func (apl *Applier) DropTriggersFromGhost() error {
 }
 
 // createTriggers creates the triggers on the applied host
-func (apl *Applier) createTriggers(tableName string) error {
+func (apl *Applier) createTriggers(ctx context.Context, tableName string, exec func(context.Context, string, ...interface{}) (gosql.Result, error)) error {
 	if len(apl.migrationContext.Triggers) > 0 {
 		for _, trigger := range apl.migrationContext.Triggers {
 			triggerName := apl.migrationContext.GetGhostTriggerName(trigger.Name)
@@ -1161,7 +1164,7 @@ func (apl *Applier) createTriggers(tableName string) error {
 				sql.EscapeName(apl.migrationContext.DatabaseName),
 				sql.EscapeName(tableName),
 			)
-			if _, err := sqlutils.ExecNoPrepare(apl.db, query); err != nil {
+			if _, err := exec(ctx, query); err != nil {
 				return err
 			}
 		}
@@ -1172,7 +1175,7 @@ func (apl *Applier) createTriggers(tableName string) error {
 
 // CreateTriggers creates the original triggers on applier host
 func (apl *Applier) CreateTriggersOnGhost() error {
-	err := apl.createTriggers(apl.migrationContext.GetGhostTableName())
+	err := apl.createTriggers(context.Background(), apl.migrationContext.GetGhostTableName(), apl.db.ExecContext)
 	return err
 }
 
@@ -1659,24 +1662,11 @@ func (apl *Applier) SwapTablesQuickAndBumpy() error {
 // RenameTablesRollback renames back both table: original back to ghost,
 // _old back to original. This is used by `--test-on-replica`
 func (apl *Applier) RenameTablesRollback() (renameError error) {
-	// Restoring tables to original names.
-	// We prefer the single, atomic operation:
-	query := fmt.Sprintf(`rename /* gh-ost */ table %s.%s to %s.%s, %s.%s to %s.%s`,
-		sql.EscapeName(apl.migrationContext.DatabaseName),
-		sql.EscapeName(apl.migrationContext.OriginalTableName),
-		sql.EscapeName(apl.migrationContext.DatabaseName),
-		sql.EscapeName(apl.migrationContext.GetGhostTableName()),
-		sql.EscapeName(apl.migrationContext.DatabaseName),
-		sql.EscapeName(apl.migrationContext.GetOldTableName()),
-		sql.EscapeName(apl.migrationContext.DatabaseName),
-		sql.EscapeName(apl.migrationContext.OriginalTableName),
-	)
-	apl.migrationContext.Log.Infof("Renaming back both tables")
-	if _, err := sqlutils.ExecNoPrepare(apl.db, query); err == nil {
+	if err := apl.renameTablesRollback(context.Background()); err == nil {
 		return nil
 	}
 	// But, if for some reason the above was impossible to do, we rename one by one.
-	query = fmt.Sprintf(`rename /* gh-ost */ table %s.%s to %s.%s`,
+	query := fmt.Sprintf(`rename /* gh-ost */ table %s.%s to %s.%s`,
 		sql.EscapeName(apl.migrationContext.DatabaseName),
 		sql.EscapeName(apl.migrationContext.OriginalTableName),
 		sql.EscapeName(apl.migrationContext.DatabaseName),
@@ -1699,6 +1689,26 @@ func (apl *Applier) RenameTablesRollback() (renameError error) {
 	return apl.migrationContext.Log.Errore(renameError)
 }
 
+// renameTablesRollback performs only the atomic swapback. Single-session uses
+// this without the legacy fallback: a lost reply must not trigger more renames.
+func (apl *Applier) renameTablesRollback(ctx context.Context) error {
+	// Restoring tables to original names.
+	// We prefer the single, atomic operation:
+	query := fmt.Sprintf(`rename /* gh-ost */ table %s.%s to %s.%s, %s.%s to %s.%s`,
+		sql.EscapeName(apl.migrationContext.DatabaseName),
+		sql.EscapeName(apl.migrationContext.OriginalTableName),
+		sql.EscapeName(apl.migrationContext.DatabaseName),
+		sql.EscapeName(apl.migrationContext.GetGhostTableName()),
+		sql.EscapeName(apl.migrationContext.DatabaseName),
+		sql.EscapeName(apl.migrationContext.GetOldTableName()),
+		sql.EscapeName(apl.migrationContext.DatabaseName),
+		sql.EscapeName(apl.migrationContext.OriginalTableName),
+	)
+	apl.migrationContext.Log.Infof("Renaming back both tables")
+	_, err := apl.db.ExecContext(ctx, query)
+	return err
+}
+
 // StopSlaveIOThread is applicable with --test-on-replica; it stops the IO thread, duh.
 // We need to keep the SQL thread active so as to complete processing received events,
 // and have them written to the binary log, so that we can then read them via streamer.
@@ -1715,10 +1725,14 @@ func (apl *Applier) StopSlaveIOThread() error {
 
 // StartSlaveIOThread is applicable with --test-on-replica
 func (apl *Applier) StartSlaveIOThread() error {
+	return apl.startSlaveIOThread(context.Background())
+}
+
+func (apl *Applier) startSlaveIOThread(ctx context.Context) error {
 	replicaTerm := mysql.ReplicaTermFor(apl.migrationContext.ApplierMySQLVersion, `slave`)
 	query := fmt.Sprintf("start /* gh-ost */ %s io_thread", replicaTerm)
 	apl.migrationContext.Log.Infof("Starting replication IO thread")
-	if _, err := sqlutils.ExecNoPrepare(apl.db, query); err != nil {
+	if _, err := apl.db.ExecContext(ctx, query); err != nil {
 		return err
 	}
 	apl.migrationContext.Log.Infof("Replication IO thread started")
@@ -1739,10 +1753,14 @@ func (apl *Applier) StopSlaveSQLThread() error {
 
 // StartSlaveSQLThread is applicable with --test-on-replica
 func (apl *Applier) StartSlaveSQLThread() error {
+	return apl.startSlaveSQLThread(context.Background())
+}
+
+func (apl *Applier) startSlaveSQLThread(ctx context.Context) error {
 	replicaTerm := mysql.ReplicaTermFor(apl.migrationContext.ApplierMySQLVersion, `slave`)
 	query := fmt.Sprintf("start /* gh-ost */ %s sql_thread", replicaTerm)
 	apl.migrationContext.Log.Infof("Verifying SQL thread is running")
-	if _, err := sqlutils.ExecNoPrepare(apl.db, query); err != nil {
+	if _, err := apl.db.ExecContext(ctx, query); err != nil {
 		return err
 	}
 	apl.migrationContext.Log.Infof("SQL thread started")
@@ -1768,10 +1786,14 @@ func (apl *Applier) StopReplication() error {
 
 // StartReplication is used by `--test-on-replica` on cut-over failure
 func (apl *Applier) StartReplication() error {
-	if err := apl.StartSlaveIOThread(); err != nil {
+	return apl.startReplication(context.Background())
+}
+
+func (apl *Applier) startReplication(ctx context.Context) error {
+	if err := apl.startSlaveIOThread(ctx); err != nil {
 		return err
 	}
-	if err := apl.StartSlaveSQLThread(); err != nil {
+	if err := apl.startSlaveSQLThread(ctx); err != nil {
 		return err
 	}
 	apl.migrationContext.Log.Infof("Replication started")
@@ -2406,7 +2428,7 @@ func (apl *Applier) buildDMLEventQuery(dmlEvent *binlog.BinlogDMLEvent) []*dmlBu
 // interleaved after each statement to detect warnings from any statement in the batch.
 // This is used when PanicOnWarnings is enabled to ensure warnings from middle statements
 // are not lost (SHOW WARNINGS only shows warnings from the last statement in a multi-statement batch).
-func (apl *Applier) executeBatchWithWarningChecking(ctx context.Context, tx *gosql.Tx, buildResults []*dmlBuildResult) (int64, error) {
+func (apl *Applier) executeBatchWithWarningChecking(ctx context.Context, tx dmlQueryer, buildResults []*dmlBuildResult) (int64, error) {
 	// Build query with interleaved SHOW WARNINGS: stmt1; SHOW WARNINGS; stmt2; SHOW WARNINGS; ...
 	var queryBuilder strings.Builder
 	args := make([]interface{}, 0)
@@ -2503,6 +2525,82 @@ func (apl *Applier) executeBatchWithWarningChecking(ctx context.Context, tx *gos
 	return totalDelta, nil
 }
 
+// dmlQueryer is implemented by both sql.Tx and the pinned lock owner.
+type dmlQueryer interface {
+	QueryContext(context.Context, string, ...interface{}) (*gosql.Rows, error)
+}
+
+// executeDMLEventBatch shares SQL construction, conversions, warning checks and
+// affected-row accounting. The caller owns transaction boundaries and counters.
+func (apl *Applier) executeDMLEventBatch(ctx context.Context, conn *gosql.Conn, queryer dmlQueryer, dmlEvents []*binlog.BinlogDMLEvent) (totalDelta int64, err error) {
+	buildResults := make([]*dmlBuildResult, 0, len(dmlEvents))
+	nArgs := 0
+	for _, dmlEvent := range dmlEvents {
+		for _, buildResult := range apl.buildDMLEventQuery(dmlEvent) {
+			if buildResult.err != nil {
+				return 0, buildResult.err
+			}
+			nArgs += len(buildResult.args)
+			buildResults = append(buildResults, buildResult)
+		}
+	}
+
+	// When PanicOnWarnings is enabled, we need to check warnings after each statement
+	// in the batch. SHOW WARNINGS only shows warnings from the last statement in a
+	// multi-statement query, so we interleave SHOW WARNINGS after each DML statement.
+	if apl.migrationContext.PanicOnWarnings {
+		queryStartTime := time.Now()
+		totalDelta, err = apl.executeBatchWithWarningChecking(ctx, queryer, buildResults)
+		metrics.RecordQueryDuration(apl.migrationContext.Metrics, "target", "binlog_apply", time.Since(queryStartTime), err)
+		if err != nil {
+			return 0, err
+		}
+	} else {
+		// Fast path: batch together DML queries into multi-statements to minimize network trips.
+		// We use the raw driver connection to access the rows affected for each statement.
+		queryStartTime := time.Now()
+		execErr := conn.Raw(func(driverConn any) error {
+			ex := driverConn.(driver.ExecerContext)
+			nvc := driverConn.(driver.NamedValueChecker)
+
+			multiArgs := make([]driver.NamedValue, 0, nArgs)
+			multiQueryBuilder := strings.Builder{}
+			for _, buildResult := range buildResults {
+				for _, arg := range buildResult.args {
+					nv := driver.NamedValue{Value: driver.Value(arg)}
+					nvc.CheckNamedValue(&nv)
+					multiArgs = append(multiArgs, nv)
+				}
+
+				multiQueryBuilder.WriteString(buildResult.query)
+				multiQueryBuilder.WriteString(";\n")
+			}
+
+			res, err := ex.ExecContext(ctx, multiQueryBuilder.String(), multiArgs)
+			if err != nil {
+				err = fmt.Errorf("%w; query=%s; args=%+v", err, multiQueryBuilder.String(), multiArgs)
+				return err
+			}
+
+			mysqlRes := res.(drivermysql.Result)
+
+			// each DML is either a single insert (delta +1), update (delta +0) or delete (delta -1).
+			// multiplying by the rows actually affected (either 0 or 1) will give an accurate row delta for this DML event
+			for i, rowsAffected := range mysqlRes.AllRowsAffected() {
+				totalDelta += buildResults[i].rowsDelta * rowsAffected
+			}
+			return nil
+		})
+
+		metrics.RecordQueryDuration(apl.migrationContext.Metrics, "target", "binlog_apply", time.Since(queryStartTime), execErr)
+		if execErr != nil {
+			return 0, execErr
+		}
+	}
+
+	return totalDelta, nil
+}
+
 // ApplyDMLEventQueries applies multiple DML queries onto the _ghost_ table
 func (apl *Applier) ApplyDMLEventQueries(dmlEvents [](*binlog.BinlogDMLEvent)) error {
 	var totalDelta int64
@@ -2530,71 +2628,10 @@ func (apl *Applier) ApplyDMLEventQueries(dmlEvents [](*binlog.BinlogDMLEvent)) e
 			return err
 		}
 
-		buildResults := make([]*dmlBuildResult, 0, len(dmlEvents))
-		nArgs := 0
-		for _, dmlEvent := range dmlEvents {
-			for _, buildResult := range apl.buildDMLEventQuery(dmlEvent) {
-				if buildResult.err != nil {
-					return rollback(buildResult.err)
-				}
-				nArgs += len(buildResult.args)
-				buildResults = append(buildResults, buildResult)
-			}
+		totalDelta, err = apl.executeDMLEventBatch(ctx, conn, tx, dmlEvents)
+		if err != nil {
+			return rollback(err)
 		}
-
-		// When PanicOnWarnings is enabled, we need to check warnings after each statement
-		// in the batch. SHOW WARNINGS only shows warnings from the last statement in a
-		// multi-statement query, so we interleave SHOW WARNINGS after each DML statement.
-		if apl.migrationContext.PanicOnWarnings {
-			queryStartTime := time.Now()
-			totalDelta, err = apl.executeBatchWithWarningChecking(ctx, tx, buildResults)
-			metrics.RecordQueryDuration(apl.migrationContext.Metrics, "target", "binlog_apply", time.Since(queryStartTime), err)
-			if err != nil {
-				return rollback(err)
-			}
-		} else {
-			// Fast path: batch together DML queries into multi-statements to minimize network trips.
-			// We use the raw driver connection to access the rows affected for each statement.
-			queryStartTime := time.Now()
-			execErr := conn.Raw(func(driverConn any) error {
-				ex := driverConn.(driver.ExecerContext)
-				nvc := driverConn.(driver.NamedValueChecker)
-
-				multiArgs := make([]driver.NamedValue, 0, nArgs)
-				multiQueryBuilder := strings.Builder{}
-				for _, buildResult := range buildResults {
-					for _, arg := range buildResult.args {
-						nv := driver.NamedValue{Value: driver.Value(arg)}
-						nvc.CheckNamedValue(&nv)
-						multiArgs = append(multiArgs, nv)
-					}
-
-					multiQueryBuilder.WriteString(buildResult.query)
-					multiQueryBuilder.WriteString(";\n")
-				}
-
-				res, err := ex.ExecContext(ctx, multiQueryBuilder.String(), multiArgs)
-				if err != nil {
-					err = fmt.Errorf("%w; query=%s; args=%+v", err, multiQueryBuilder.String(), multiArgs)
-					return err
-				}
-
-				mysqlRes := res.(drivermysql.Result)
-
-				// each DML is either a single insert (delta +1), update (delta +0) or delete (delta -1).
-				// multiplying by the rows actually affected (either 0 or 1) will give an accurate row delta for this DML event
-				for i, rowsAffected := range mysqlRes.AllRowsAffected() {
-					totalDelta += buildResults[i].rowsDelta * rowsAffected
-				}
-				return nil
-			})
-
-			metrics.RecordQueryDuration(apl.migrationContext.Metrics, "target", "binlog_apply", time.Since(queryStartTime), execErr)
-			if execErr != nil {
-				return rollback(execErr)
-			}
-		}
-
 		if err := tx.Commit(); err != nil {
 			return err
 		}
