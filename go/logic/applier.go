@@ -67,6 +67,9 @@ var (
 	// reserveKillConnTimeout bounds reserving the connection that the lock session kills the
 	// RENAME on. No lock is held meanwhile; past it, the attempt fails and is retried.
 	reserveKillConnTimeout = 10 * time.Second
+	// metadataLockAccessCheckTimeout bounds checking, before the row copy, that the cut-over's
+	// metadata lock check can run (see CheckMetadataLockAccess). No lock is held meanwhile.
+	metadataLockAccessCheckTimeout = 5 * time.Second
 	// reserveAtomicCutOverConnsTimeout bounds reserving the connections for a cut-over
 	// attempt. No lock is held meanwhile; past it, the attempt fails and is retried.
 	reserveAtomicCutOverConnsTimeout = 10 * time.Second
@@ -165,13 +168,30 @@ func (e notFoundError) Error() string { return "cannot find " + e.what }
 
 // isRetryableCheckError reports whether a cut-over check that failed with err can succeed when
 // repeated on the same connection: it ran but found nothing yet, or the server returned an
-// error, e.g. on reaching MAX_EXECUTION_TIME. Any other failure means that the client gave up
-// on the query, or that the connection is broken: the driver then closes the connection, and
-// a reserved connection is not replaced, so no later check on it can succeed.
+// error, e.g. on reaching MAX_EXECUTION_TIME, other than refusing it for lack of privileges,
+// which repeating does not change. Any other failure means that the client gave up on the
+// query, or that the connection is broken: the driver then closes the connection, and a
+// reserved connection is not replaced, so no later check on it can succeed.
 func isRetryableCheckError(err error) bool {
 	var notFound notFoundError
 	var mysqlErr *drivermysql.MySQLError
-	return errors.As(err, &notFound) || errors.As(err, &mysqlErr)
+	return errors.As(err, &notFound) || (errors.As(err, &mysqlErr) && !isAccessDeniedError(err))
+}
+
+// isAccessDeniedError reports whether the server refused a query for lack of privileges.
+func isAccessDeniedError(err error) bool {
+	var mysqlErr *drivermysql.MySQLError
+	if !errors.As(err, &mysqlErr) {
+		return false
+	}
+	switch mysqlErr.Number {
+	case 1044, // ER_DBACCESS_DENIED_ERROR
+		1142, // ER_TABLEACCESS_DENIED_ERROR
+		1143, // ER_COLUMNACCESS_DENIED_ERROR
+		1227: // ER_SPECIFIC_ACCESS_DENIED_ERROR
+		return true
+	}
+	return false
 }
 
 // ErrCutOverRenameNotStopped means that a cut-over attempt released the lock on the original
@@ -1023,6 +1043,21 @@ func (apl *Applier) StateMetadataLockInstrument() error {
 	apl.migrationContext.IsOpenMetadataLockInstruments = true
 	apl.migrationContext.Log.Infof("instrument wait/lock/metadata/sql/mdl enabled")
 	return nil
+}
+
+// CheckMetadataLockAccess checks that this account can run the query the cut-over uses to find
+// the RENAME's pending metadata lock (see ExpectMetadataLock). The metadata lock instrument can
+// be enabled while the account cannot read performance_schema.metadata_locks or
+// performance_schema.threads: every cut-over attempt would then fail that check, with the
+// original table locked. The query runs for session id 0, which never exists, so finding
+// nothing means it can run.
+func (apl *Applier) CheckMetadataLockAccess() error {
+	err := apl.ExpectMetadataLock(context.Background(), apl.db, 0, metadataLockAccessCheckTimeout)
+	var notFound notFoundError
+	if errors.As(err, &notFound) {
+		return nil
+	}
+	return err
 }
 
 // DetectProcessListSource checks whether this account can read performance_schema.threads,

@@ -1519,6 +1519,45 @@ func (suite *MigratorTestSuite) TestCutOverStopsWhenRenameCannotBeConfirmedStopp
 	suite.Require().ErrorIs(migrationContext.GetAbortError(), ErrCutOverRenameNotStopped)
 }
 
+// An applier account for which the metadata lock instrument shows as enabled, but which
+// cannot read performance_schema.threads, would fail the metadata lock check at every
+// cut-over attempt. The migration must bail out before copying rows instead.
+func (suite *MigratorTestSuite) TestMigrateBailsOutWhenMetadataLockCheckCannotRun() {
+	ctx := context.Background()
+	_, err := suite.db.ExecContext(ctx, fmt.Sprintf("CREATE TABLE %s (id INT PRIMARY KEY, name VARCHAR(64))", getTestTableName()))
+	suite.Require().NoError(err)
+	_, err = suite.db.ExecContext(ctx, fmt.Sprintf("INSERT INTO %s VALUES (1, 'a')", getTestTableName()))
+	suite.Require().NoError(err)
+
+	const user, password = "ghost-no-threads", "pw"
+	createTestUser(suite.T(), suite.db, user, password,
+		"REPLICATION CLIENT, REPLICATION SLAVE ON *.*",
+		"SELECT ON performance_schema.setup_instruments",
+		"SELECT ON performance_schema.metadata_locks")
+	// The migrator derives the applier's connection from the inspector's.
+	connectionConfig, err := getTestConnectionConfig(ctx, suite.mysqlContainer)
+	suite.Require().NoError(err)
+	connectionConfig.User = user
+	connectionConfig.Password = password
+
+	migrationContext := newTestMigrationContext()
+	migrationContext.ApplierConnectionConfig = connectionConfig
+	migrationContext.InspectorConnectionConfig = connectionConfig
+	migrationContext.SetConnectionConfig("innodb")
+	migrationContext.AlterStatementOptions = "ADD COLUMN foobar varchar(255)"
+	// Were the check missing, every cut-over attempt would fail: give up soon.
+	migrationContext.SetDefaultNumRetries(2)
+
+	err = NewMigrator(migrationContext, "0.0.0").Migrate()
+	suite.Require().ErrorContains(err, "the metadata lock check cannot run")
+	suite.Require().True(isAccessDeniedError(err), "%v", err)
+
+	// No row was copied.
+	var count int
+	suite.Require().NoError(suite.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM "+getTestGhostTableName()).Scan(&count))
+	suite.Require().Zero(count)
+}
+
 func (suite *MigratorTestSuite) TestRevertEmpty() {
 	ctx := context.Background()
 

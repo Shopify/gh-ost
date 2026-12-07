@@ -2,10 +2,11 @@ package logic
 
 import (
 	"context"
-
+	gosql "database/sql"
 	"fmt"
 	"os"
 	"path/filepath"
+	"testing"
 
 	"github.com/github/gh-ost/go/base"
 	"github.com/github/gh-ost/go/mysql"
@@ -54,6 +55,28 @@ func getTestConnectionConfig(ctx context.Context, container testcontainers.Conta
 	connectionConfig.Password = testMysqlPass
 
 	return connectionConfig, nil
+}
+
+// createTestUser creates a user with all privileges on the test database, and the given
+// further grants, e.g. "SELECT ON performance_schema.threads". It drops the user when the
+// test ends.
+func createTestUser(t *testing.T, db *gosql.DB, user, password string, grants ...string) {
+	t.Helper()
+	queries := []string{
+		fmt.Sprintf("CREATE USER '%s'@'%%' IDENTIFIED BY '%s'", user, password),
+		fmt.Sprintf("GRANT ALL ON `%s`.* TO '%s'@'%%'", testMysqlDatabase, user),
+	}
+	for _, grant := range grants {
+		queries = append(queries, fmt.Sprintf("GRANT %s TO '%s'@'%%'", grant, user))
+	}
+	for _, query := range queries {
+		if _, err := db.Exec(query); err != nil {
+			t.Fatalf("%s: %v", query, err)
+		}
+	}
+	t.Cleanup(func() {
+		_, _ = db.Exec(fmt.Sprintf("DROP USER '%s'@'%%'", user))
+	})
 }
 
 func newTestMigrationContext() *base.MigrationContext {

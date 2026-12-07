@@ -14,6 +14,7 @@
   - either:
     - `SUPER, REPLICATION SLAVE` on `*.*`, or:
     - `REPLICATION CLIENT, REPLICATION SLAVE` on `*.*`
+  - unless `--skip-metadata-lock-check` is given: `SELECT` on `performance_schema.setup_instruments`, `performance_schema.metadata_locks` and `performance_schema.threads`, for the metadata lock check at cut-over (and `UPDATE` on `performance_schema.setup_instruments` with `--allow-setup-metadata-lock-instruments`, if the instrument is not enabled yet)
 
 The `SUPER` privilege is required for `STOP SLAVE`, `START SLAVE` operations. These are used on:
 

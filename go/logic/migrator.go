@@ -1769,6 +1769,12 @@ func (mgtr *Migrator) initiateApplier() error {
 			return mgtr.migrationContext.Log.Errorf("bailing out because metadata lock instrument not enabled. Use --skip-metadata-lock-check if you wish to proceed without. See https://github.com/github/gh-ost/pull/1536 for details")
 		}
 		mgtr.migrationContext.Log.Warning("proceeding without metadata lock check. There is a small chance of data loss if another session accesses the ghost table during cut-over. See https://github.com/github/gh-ost/pull/1536 for details")
+	} else if !mgtr.migrationContext.SkipMetadataLockCheck {
+		// The instrument may be on while this account cannot run the check: find out now, rather
+		// than at every cut-over attempt, with the original table locked.
+		if err := mgtr.applier.CheckMetadataLockAccess(); err != nil {
+			return mgtr.migrationContext.Log.Errore(fmt.Errorf("bailing out because the metadata lock check cannot run: %w. It needs SELECT on performance_schema.metadata_locks and performance_schema.threads. Use --skip-metadata-lock-check if you wish to proceed without. See https://github.com/github/gh-ost/pull/1536 for details", err))
+		}
 	}
 	mgtr.applier.DetectProcessListSource()
 

@@ -1414,6 +1414,9 @@ func (suite *ApplierTestSuite) TestIsRetryableCheckError() {
 		suite.Require().True(isRetryableCheckError(err), "%v", err)
 	}
 	for _, err := range []error{
+		// Lacking privileges, repeating the check cannot help.
+		&drivermysql.MySQLError{Number: 1142, Message: "SELECT command denied to user 'gh-ost'@'%' for table 'metadata_locks'"},
+		fmt.Errorf("wrapped: %w", &drivermysql.MySQLError{Number: 1227, Message: "Access denied; you need (at least one of) the PROCESS privilege(s) for this operation"}),
 		context.DeadlineExceeded,
 		context.Canceled,
 		driver.ErrBadConn,
@@ -1423,6 +1426,67 @@ func (suite *ApplierTestSuite) TestIsRetryableCheckError() {
 	} {
 		suite.Require().False(isRetryableCheckError(err), "%v", err)
 	}
+}
+
+// newApplierAs returns an applier, ready to cut over, that connects as the given user.
+func (suite *ApplierTestSuite) newApplierAs(user, password string) *Applier {
+	connectionConfig, err := getTestConnectionConfig(context.Background(), suite.mysqlContainer)
+	suite.Require().NoError(err)
+	connectionConfig.User = user
+	connectionConfig.Password = password
+	migrationContext := newTestMigrationContext()
+	migrationContext.ApplierConnectionConfig = connectionConfig
+	migrationContext.SetConnectionConfig("innodb")
+	applier := NewApplier(migrationContext)
+	suite.T().Cleanup(applier.Teardown)
+	suite.Require().NoError(applier.InitDBConnections())
+	return applier
+}
+
+// The metadata lock check at cut-over joins performance_schema.metadata_locks with
+// performance_schema.threads. An account that may read setup_instruments, so that the
+// instrument shows as enabled, but not both of those tables, must be caught before the row
+// copy.
+func (suite *ApplierTestSuite) TestCheckMetadataLockAccess() {
+	_, err := suite.db.Exec(fmt.Sprintf("CREATE TABLE %s (id INT PRIMARY KEY)", getTestTableName()))
+	suite.Require().NoError(err)
+	suite.Require().NoError(suite.newApplierAs(testMysqlUser, testMysqlPass).CheckMetadataLockAccess())
+
+	for user, grants := range map[string][]string{
+		"ghost-no-threads": {"SELECT ON performance_schema.setup_instruments", "SELECT ON performance_schema.metadata_locks"},
+		"ghost-no-mdl":     {"SELECT ON performance_schema.setup_instruments", "SELECT ON performance_schema.threads"},
+	} {
+		createTestUser(suite.T(), suite.db, user, "pw", grants...)
+		applier := suite.newApplierAs(user, "pw")
+		suite.Require().NoError(applier.StateMetadataLockInstrument(), user)
+		suite.Require().True(applier.migrationContext.IsOpenMetadataLockInstruments, user)
+
+		err := applier.CheckMetadataLockAccess()
+		suite.Require().Error(err, user)
+		suite.Require().True(isAccessDeniedError(err), "%s: %v", user, err)
+	}
+}
+
+// If the metadata lock check is refused for lack of privileges during a cut-over, e.g.
+// because a grant was revoked after startup, repeating it cannot help: the handoff kills the
+// RENAME right away instead of at its deadline.
+func (suite *ApplierTestSuite) TestAtomicCutOverGivesUpAtOnceWhenMetadataLocksCannotBeRead() {
+	const user, password = "ghost-no-mdl", "pw"
+	createTestUser(suite.T(), suite.db, user, password,
+		"SELECT ON performance_schema.setup_instruments", "SELECT ON performance_schema.threads")
+	h := suite.lockForCutOver(10, func(migrationContext *base.MigrationContext) {
+		migrationContext.ApplierConnectionConfig.User = user
+		migrationContext.ApplierConnectionConfig.Password = password
+	})
+	h.startRename()
+
+	start := time.Now()
+	h.okToUnlockTable <- &AtomicCutOverRenameHandoff{Deadline: time.Now().Add(5 * time.Second)}
+	suite.Require().NoError(h.waitUnlocked())
+	suite.Require().Less(time.Since(start), time.Second)
+	suite.requireHandoffOutcome(h, metrics.RenameHandoffRenameKilled)
+	suite.requireSessionGone(h.renameSessionId)
+	suite.requireTablesNotSwapped()
 }
 
 // When a check reaches its client-side deadline, the driver closes the reserved check
