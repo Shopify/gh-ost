@@ -116,13 +116,13 @@ func (c *AtomicCutOverConns) release(ctx context.Context) {
 	}
 }
 
-// Refresh checks that the reserved RENAME and check sessions are still alive, right before the
+// Refresh checks that the reserved RENAME, check, and apply sessions are still alive, right before the
 // table is locked. They have waited, idle, since they were reserved, possibly through a slow
 // creation of the magic table and login of the kill connection. Checking them also restarts
 // their idle timers, so that from then on their idle timeout only has to cover the lock
 // phase (see reservedSessionIdleTimeoutSeconds).
 func (c *AtomicCutOverConns) Refresh(ctx context.Context) error {
-	for _, conn := range []*gosql.Conn{c.Rename, c.Checks} {
+	for _, conn := range []*gosql.Conn{c.Rename, c.Checks, c.Apply} {
 		if err := conn.PingContext(ctx); err != nil {
 			return fmt.Errorf("a reserved cut-over connection was lost before locking the table: %w", err)
 		}
@@ -1993,7 +1993,7 @@ func (apl *Applier) RevertAtomicCutOverWaitTimeout(tx *gosql.Tx) {
 // handoff is treated as an abort. It runs on conns.Lock, and checks on conns.Checks. If it
 // had to release the lock without confirming that the RENAME was stopped, it reports
 // ErrCutOverRenameNotStopped on tableUnlocked, and returns it.
-func (apl *Applier) AtomicCutOverMagicLock(sessionIdChan chan int64, tableLocked chan<- error, okToUnlockTable <-chan *AtomicCutOverRenameHandoff, tableUnlocked chan<- error, rename *atomicCutOverRename, conns *AtomicCutOverConns) error {
+func (apl *Applier) AtomicCutOverMagicLock(sessionIdChan chan int64, tableLocked chan<- error, okToUnlockTable <-chan *AtomicCutOverRenameHandoff, tableUnlocked chan<- error, rename *atomicCutOverRename, conns *AtomicCutOverConns, prepareLock func(context.Context) error) error {
 	// However this ends, this session can no longer KILL the RENAME session afterwards.
 	defer rename.releaseSession()
 
@@ -2055,19 +2055,19 @@ func (apl *Applier) AtomicCutOverMagicLock(sessionIdChan chan int64, tableLocked
 		_ = killConn.Close()
 	}()
 
-	if err := apl.InitAtomicCutOverWaitTimeout(tx); err != nil {
-		tableLocked <- err
-		return err
-	}
-	defer apl.RevertAtomicCutOverWaitTimeout(tx)
-
-	refreshCtx, cancelRefresh := context.WithTimeout(context.Background(), reserveAtomicCutOverConnsTimeout)
-	err = conns.Refresh(refreshCtx)
+	refreshCtx, cancelRefresh := context.WithTimeout(apl.migrationContext.GetContext(), reserveAtomicCutOverConnsTimeout)
+	err = prepareLock(refreshCtx)
 	cancelRefresh()
 	if err != nil {
 		tableLocked <- err
 		return err
 	}
+
+	if err := apl.InitAtomicCutOverWaitTimeout(tx); err != nil {
+		tableLocked <- err
+		return err
+	}
+	defer apl.RevertAtomicCutOverWaitTimeout(tx)
 
 	query = fmt.Sprintf(`lock /* gh-ost */ tables %s.%s write, %s.%s write`,
 		sql.EscapeName(apl.migrationContext.DatabaseName),

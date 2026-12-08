@@ -993,10 +993,10 @@ func (mgtr *Migrator) waitForEventsUpToLock() error {
 	return mgtr.waitForCutOverDrain(context.Background(), func(_ context.Context, value string) error {
 		_, err := mgtr.applier.WriteChangelogState(value)
 		return err
-	})
+	}, nil)
 }
 
-func (mgtr *Migrator) waitForCutOverDrain(ctx context.Context, writeMarker func(context.Context, string) error) error {
+func (mgtr *Migrator) waitForCutOverDrain(ctx context.Context, writeMarker func(context.Context, string) error, applyFailed <-chan error) error {
 	ctx, cancel := context.WithTimeout(ctx, time.Duration(mgtr.migrationContext.CutOverLockTimeoutSeconds)*time.Second)
 	defer cancel()
 
@@ -1013,6 +1013,8 @@ func (mgtr *Migrator) waitForCutOverDrain(ctx context.Context, writeMarker func(
 	var lockProcessed *lockProcessedStruct
 	for found := false; !found; {
 		select {
+		case err := <-applyFailed:
+			return err
 		case <-ctx.Done():
 			{
 				return fmt.Errorf("waiting for events up to lock: %w", ctx.Err())
@@ -1155,16 +1157,13 @@ func (mgtr *Migrator) atomicCutOver() (err error) {
 	defer atomic.StoreInt64(&mgtr.migrationContext.InCutOverCriticalSectionFlag, 0)
 
 	applyCtx, cancelApply := context.WithCancel(context.WithoutCancel(mgtr.migrationContext.GetContext()))
-	apply := &cutOverApply{ctx: applyCtx, cancel: cancelApply, conn: conns.Apply}
+	apply := &cutOverApply{ctx: applyCtx, cancel: cancelApply, conn: conns.Apply, failed: make(chan error, 1)}
 	// This runs after the lock goroutine finishes, but before conns.Release.
 	defer func() {
 		if applyErr := mgtr.stopCutOverApply(apply); applyErr != nil {
 			err = applyErr
 		}
 	}()
-	if err := mgtr.startCutOverApply(apply); err != nil {
-		return fmt.Errorf("handing off cut-over apply connection before locking: %w", err)
-	}
 
 	// On a handoff, the lock session releases the lock as soon as the RENAME, if issued,
 	// takes the original table ahead of any queued DML, or can no longer run at all.
@@ -1207,7 +1206,13 @@ func (mgtr *Migrator) atomicCutOver() (err error) {
 	lockSessionExited = make(chan struct{})
 	go func() {
 		defer close(lockSessionExited)
-		lockSessionErr = mgtr.applier.AtomicCutOverMagicLock(lockOriginalSessionIdChan, tableLocked, okToUnlockTable, tableUnlocked, rename, conns)
+		prepareLock := func(ctx context.Context) error {
+			if err := mgtr.startCutOverApply(ctx, apply, conns.Refresh); err != nil {
+				return fmt.Errorf("handing off cut-over apply connection before locking: %w", err)
+			}
+			return nil
+		}
+		lockSessionErr = mgtr.applier.AtomicCutOverMagicLock(lockOriginalSessionIdChan, tableLocked, okToUnlockTable, tableUnlocked, rename, conns, prepareLock)
 		if lockSessionErr != nil {
 			mgtr.migrationContext.Log.Errore(lockSessionErr)
 		}
@@ -1224,7 +1229,7 @@ func (mgtr *Migrator) atomicCutOver() (err error) {
 	if err := mgtr.waitForCutOverDrain(mgtr.migrationContext.GetContext(), func(ctx context.Context, value string) error {
 		apply.marker.Store(&value)
 		return mgtr.applier.writeCutOverChangelogState(ctx, conns.Checks, value)
-	}); err != nil {
+	}, apply.failed); err != nil {
 		return mgtr.migrationContext.Log.Errore(err)
 	}
 

@@ -21,21 +21,29 @@ type cutOverApply struct {
 	cancel context.CancelFunc
 	conn   *gosql.Conn
 	marker atomic.Pointer[string]
+	failed chan error
 	mu     sync.Mutex
 	err    error
 }
 
-func (mgtr *Migrator) startCutOverApply(apply *cutOverApply) error {
-	ctx, cancel := context.WithTimeout(mgtr.migrationContext.GetContext(), reserveAtomicCutOverConnsTimeout)
-	defer cancel()
-	ready := make(chan struct{})
+// The worker refreshes the connections between batches, then takes ownership
+// of the apply connection. No DML can race the refresh or precede the handoff.
+func (mgtr *Migrator) startCutOverApply(ctx context.Context, apply *cutOverApply, refresh func(context.Context) error) error {
+	ready := make(chan error, 1)
 	handoff := tableWriteFunc(func() error {
 		apply.mu.Lock()
 		defer apply.mu.Unlock()
-		if apply.ctx.Err() == nil {
-			mgtr.cutOverApply.Store(apply)
-			close(ready)
+		err := ctx.Err()
+		if err == nil {
+			err = refresh(ctx)
 		}
+		if err == nil {
+			err = ctx.Err()
+		}
+		if err == nil {
+			mgtr.cutOverApply.Store(apply)
+		}
+		ready <- err
 		return nil
 	})
 	select {
@@ -44,8 +52,8 @@ func (mgtr *Migrator) startCutOverApply(apply *cutOverApply) error {
 		return ctx.Err()
 	}
 	select {
-	case <-ready:
-		return ctx.Err()
+	case err := <-ready:
+		return err
 	case <-ctx.Done():
 		return ctx.Err()
 	}
@@ -67,6 +75,16 @@ func (mgtr *Migrator) applyDMLEventBatch(events []*binlog.BinlogDMLEvent) error 
 			if errors.Is(err, errCutOverApplyCommitUnknown) {
 				apply.err = err
 				mgtr.abort(err)
+				apply.mu.Unlock()
+				return err
+			}
+			if err != nil && apply.ctx.Err() == nil && retireDeadApplyConnection(apply.conn) {
+				apply.failed <- fmt.Errorf("reserved cut-over apply connection failed before COMMIT: %w", err)
+				apply.mu.Unlock()
+				// Keep the batch on the worker until the lock session unlocks.
+				// The next retry can then check out a fresh shared connection.
+				<-apply.ctx.Done()
+				return err
 			}
 			apply.mu.Unlock()
 			return err
@@ -74,6 +92,18 @@ func (mgtr *Migrator) applyDMLEventBatch(events []*binlog.BinlogDMLEvent) error 
 		apply.mu.Unlock()
 	}
 	return mgtr.applier.ApplyDMLEventQueries(events)
+}
+
+// A driver can invalidate its socket without database/sql having discarded the
+// connection yet. Raw checks that state locally and discards it if necessary.
+func retireDeadApplyConnection(conn *gosql.Conn) bool {
+	err := conn.Raw(func(raw any) error {
+		if validator, ok := raw.(driver.Validator); ok && !validator.IsValid() {
+			return driver.ErrBadConn
+		}
+		return nil
+	})
+	return errors.Is(err, gosql.ErrConnDone) || errors.Is(err, driver.ErrBadConn)
 }
 
 // Tests can simulate the server committing but the client losing the response.

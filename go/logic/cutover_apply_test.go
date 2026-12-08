@@ -46,6 +46,10 @@ func (suite *MigratorTestSuite) TestCutOverUnlocksWhenApplyBatchStalls() {
 	suite.testCutOverDrain("batch")
 }
 
+func (suite *MigratorTestSuite) TestCutOverRetriesAfterApplyDisconnectsBeforeCommit() {
+	suite.testCutOverDrain("disconnect")
+}
+
 func (suite *MigratorTestSuite) TestCutOverStopsOnUnknownApplyCommit() {
 	suite.testCutOverDrain("commit")
 }
@@ -80,12 +84,18 @@ func (suite *MigratorTestSuite) testCutOverDrain(fault string) {
 	migration.AllowSetupMetadataLockInstruments = true
 	migration.AlterStatementOptions = "ADD COLUMN foobar INT"
 	migration.CutOverLockTimeoutSeconds = 1
+	if fault == "disconnect" {
+		// Retrying a dead reservation would exhaust these retries before the
+		// 3-second drain deadline gives cut-over a chance to release it.
+		migration.SetDefaultNumRetries(2)
+		migration.CutOverLockTimeoutSeconds = 3
+	}
 	migration.PanicOnWarnings = fault == "commit" // Exercise both batch execution paths.
 	logger := &cutOverDrainTestLogger{Logger: migration.Log, beforeLock: make(chan struct{}), proceed: make(chan struct{}), locked: make(chan struct{})}
 	migration.Log = logger
 	migrator := NewMigrator(migration, "test")
 	applyActiveOnUnlock := make(chan bool, 1)
-	if fault == "batch" {
+	if fault == "batch" || fault == "disconnect" {
 		var captureUnlock sync.Once
 		logger.onUnlock = func() {
 			captureUnlock.Do(func() {
@@ -126,10 +136,10 @@ func (suite *MigratorTestSuite) testCutOverDrain(fault string) {
 	suite.Require().NoError(blocker.QueryRowContext(ctx,
 		fmt.Sprintf("SELECT id FROM `%s`.`%s` WHERE id = ? FOR UPDATE", migration.DatabaseName, table), blockedID).Scan(&id))
 
+	var applySession int64
 	if blockApply {
 		apply := migrator.cutOverApply.Load()
 		suite.Require().NotNil(apply, "the apply worker must acknowledge handoff before locking")
-		var applySession int64
 		suite.Require().NoError(apply.conn.QueryRowContext(ctx, "SELECT CONNECTION_ID()").Scan(&applySession))
 		_, err := suite.db.ExecContext(ctx, "UPDATE "+getTestTableName()+" SET value = 7 WHERE id = 1")
 		suite.Require().NoError(err)
@@ -143,6 +153,10 @@ func (suite *MigratorTestSuite) testCutOverDrain(fault string) {
 	}
 	if !blockApply {
 		suite.waitForCutOverRowLock(ctx, table, 0)
+	}
+	if fault == "disconnect" {
+		_, err := suite.db.ExecContext(ctx, fmt.Sprintf("KILL %d", applySession))
+		suite.Require().NoError(err)
 	}
 	if fault == "commit" {
 		// The stalled statement can now finish. Its COMMIT reaches MySQL, but
