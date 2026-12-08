@@ -26,8 +26,6 @@ import (
 	"github.com/stretchr/testify/suite"
 	testmysql "github.com/testcontainers/testcontainers-go/modules/mysql"
 
-	"runtime"
-
 	"github.com/github/gh-ost/go/base"
 	"github.com/github/gh-ost/go/binlog"
 	"github.com/github/gh-ost/go/metrics"
@@ -1284,6 +1282,19 @@ func (suite *MigratorTestSuite) TestCutOverLossDataCaseLockGhostBeforeRename() {
 	_, err = suite.db.ExecContext(ctx, fmt.Sprintf("insert into %s values(1,'a')", getTestTableName()))
 	suite.Require().NoError(err)
 
+	postponeFlagFile := filepath.Join(suite.T().TempDir(), "postpone.flag")
+	pendingLocks := func(tableName, lockType string) (count int) {
+		err := suite.db.QueryRowContext(ctx, `
+			select count(*) from performance_schema.metadata_locks
+			where object_type = 'TABLE' and object_schema = ? and object_name = ?
+			and lock_type = ? and lock_status = 'PENDING'`,
+			testMysqlDatabase, tableName, lockType).Scan(&count)
+		if err != nil {
+			return 0
+		}
+		return count
+	}
+
 	done := make(chan error, 1)
 	go func() {
 		connectionConfig, err := getTestConnectionConfig(ctx, suite.mysqlContainer)
@@ -1299,9 +1310,7 @@ func (suite *MigratorTestSuite) TestCutOverLossDataCaseLockGhostBeforeRename() {
 		migrationContext.AlterStatementOptions = "ADD COLUMN foobar varchar(255)"
 		migrationContext.HeartbeatIntervalMilliseconds = 100
 		migrationContext.CutOverLockTimeoutSeconds = 4
-
-		_, filename, _, _ := runtime.Caller(0)
-		migrationContext.PostponeCutOverFlagFile = filepath.Join(filepath.Dir(filename), "../../tmp/ghost.postpone.flag")
+		migrationContext.PostponeCutOverFlagFile = postponeFlagFile
 
 		migrator := NewMigrator(migrationContext, "0.0.0")
 
@@ -1309,28 +1318,53 @@ func (suite *MigratorTestSuite) TestCutOverLossDataCaseLockGhostBeforeRename() {
 		done <- migrator.Migrate()
 	}()
 
-	time.Sleep(2 * time.Second)
-	//nolint:dogsled
-	_, filename, _, _ := runtime.Caller(0)
-	err = os.Remove(filepath.Join(filepath.Dir(filename), "../../tmp/ghost.postpone.flag"))
-	if err != nil {
-		suite.Require().NoError(err)
-	}
-	time.Sleep(1 * time.Second)
+	// Wait until the migration is ready to cut over, then read the ghost table in a transaction.
+	// The transaction keeps a metadata lock on the ghost table, which the RENAME has to wait
+	// for. Nothing here depends on how long the cut-over takes.
+	suite.Require().Eventually(func() bool {
+		var tableName string
+		return base.FileExists(postponeFlagFile) &&
+			suite.db.QueryRowContext(ctx, "SHOW TABLES IN test LIKE '_testing_gho'").Scan(&tableName) == nil
+	}, 30*time.Second, 50*time.Millisecond, "migration never got ready to cut over")
+	holdConn, err := suite.db.Conn(ctx)
+	suite.Require().NoError(err)
+	defer holdConn.Close()
+	holdTx, err := holdConn.BeginTx(ctx, nil)
+	suite.Require().NoError(err)
+	defer func() { _ = holdTx.Rollback() }()
+	_, err = holdTx.ExecContext(ctx, "SELECT * FROM "+getTestGhostTableName()+" WHERE id = 1")
+	suite.Require().NoError(err)
+
+	suite.Require().NoError(os.Remove(postponeFlagFile))
+
+	// The RENAME waits for the ghost table once the cut-over has dropped its magic table. The
+	// original table is still locked then, and must stay locked: unlocking it now would let
+	// queued writes reach it before the RENAME does.
+	suite.Require().Eventually(func() bool {
+		return pendingLocks("_"+testMysqlTableName+"_gho", "EXCLUSIVE") > 0
+	}, 30*time.Second, 10*time.Millisecond, "the RENAME never waited for the ghost table")
+
+	// Write to the original table, then let go of the ghost table. The write has to wait for
+	// the cut-over lock. If it got through instead, the RENAME would swap it away with the old
+	// table, and the row counts below would show that.
+	inserted := make(chan struct{})
+	var insertErr error
 	go func() {
-		holdConn, err := suite.db.Conn(ctx)
-		suite.Require().NoError(err)
-		_, err = holdConn.ExecContext(ctx, "SELECT *, sleep(2) FROM test._testing_gho WHERE id = 1")
-		suite.Require().NoError(err)
+		defer close(inserted)
+		_, insertErr = suite.db.ExecContext(ctx, fmt.Sprintf("insert into %s (id, name) values(2,'b')", getTestTableName()))
 	}()
+	suite.Require().Eventually(func() bool {
+		select {
+		case <-inserted:
+			return true
+		default:
+			return pendingLocks(testMysqlTableName, "SHARED_WRITE") > 0
+		}
+	}, 30*time.Second, 10*time.Millisecond, "the insert neither waited for the original table nor returned")
+	suite.Require().NoError(holdTx.Rollback())
 
-	dmlConn, err := suite.db.Conn(ctx)
-	suite.Require().NoError(err)
-
-	_, err = dmlConn.ExecContext(ctx, fmt.Sprintf("insert into %s (id, name) values(2,'b')", getTestTableName()))
-	fmt.Println("insert into table original table")
-	suite.Require().NoError(err)
-
+	<-inserted
+	suite.Require().NoError(insertErr)
 	migrateErr := <-done
 	suite.Require().NoError(migrateErr)
 

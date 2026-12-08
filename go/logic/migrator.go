@@ -30,6 +30,10 @@ var (
 	checkpointTimeout                 = 2 * time.Second
 )
 
+// writeFuncsIdleWait is how long executeWriteFuncs waits for an event or a row copy chunk when
+// neither is queued, before it checks again whether the migration has ended.
+const writeFuncsIdleWait = time.Second
+
 type ChangelogState string
 
 const (
@@ -2113,9 +2117,25 @@ func (mgtr *Migrator) executeWriteFuncs() error {
 			}
 		default:
 			{
+				// No event is queued. Wait for an event or a row copy chunk, whichever comes
+				// first, rather than sleep when there is neither: an event is then applied as
+				// soon as it arrives. That matters most during cut-over, where the original
+				// table stays locked until the last events are applied. The wait is bounded, so
+				// that the loop gets back to its checks above.
+				idle := time.NewTimer(writeFuncsIdleWait)
 				select {
+				case eventStruct := <-mgtr.applyEventsQueue:
+					{
+						// Throttling may have started during the wait.
+						mgtr.throttler.throttle(nil)
+						if err := mgtr.onApplyEventStruct(eventStruct); err != nil {
+							return err
+						}
+					}
 				case copyRowsFunc := <-mgtr.copyRowsQueue:
 					{
+						// Throttling may have started during the wait.
+						mgtr.throttler.throttle(nil)
 						copyRowsStartTime := time.Now()
 						// Retries are handled within the copyRowsFunc
 						if err := copyRowsFunc(); err != nil {
@@ -2133,14 +2153,14 @@ func (mgtr *Migrator) executeWriteFuncs() error {
 							}
 						}
 					}
-				default:
+				case <-idle.C:
 					{
 						// Hmmmmm... nothing in the queue; no events, but also no row copy.
-						// This is possible upon load. Let's just sleep it over.
-						mgtr.migrationContext.Log.Debugf("Getting nothing in the write queue. Sleeping...")
-						time.Sleep(time.Second)
+						// This is possible upon load, and usual once the row copy is complete.
+						mgtr.migrationContext.Log.Debugf("Getting nothing in the write queue.")
 					}
 				}
+				idle.Stop()
 			}
 		}
 	}
