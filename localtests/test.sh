@@ -346,6 +346,11 @@ test_single() {
     fi
 
     if [ -f $tests_path/$test_name/before.sql ]; then
+        # before.sql may change how the replica applies what create.sql wrote on the
+        # master: copy-retries-exhausted shrinks max_binlog_cache_size below what its
+        # seed insert needs, which stops replication if the replica has yet to apply
+        # the insert. Let the replica apply create.sql first.
+        wait_replica_caught_up
         gh-ost-test-mysql-master --default-character-set=utf8mb4 test < $tests_path/$test_name/before.sql
         gh-ost-test-mysql-replica --default-character-set=utf8mb4 test < $tests_path/$test_name/before.sql
     fi
