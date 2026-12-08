@@ -1992,8 +1992,9 @@ func (apl *Applier) RevertAtomicCutOverWaitTimeout(tx *gosql.Tx) {
 // table ahead of any queued DML or can no longer run (see handOverLockToRename). A nil
 // handoff is treated as an abort. It runs on conns.Lock, and checks on conns.Checks. If it
 // had to release the lock without confirming that the RENAME was stopped, it reports
-// ErrCutOverRenameNotStopped on tableUnlocked, and returns it.
-func (apl *Applier) AtomicCutOverMagicLock(sessionIdChan chan int64, tableLocked chan<- error, okToUnlockTable <-chan *AtomicCutOverRenameHandoff, tableUnlocked chan<- error, rename *atomicCutOverRename, conns *AtomicCutOverConns, prepareLock func(context.Context) error) error {
+// ErrCutOverRenameNotStopped on tableUnlocked, and returns it. afterUnlock runs
+// as soon as MySQL acknowledges UNLOCK TABLES, before session cleanup.
+func (apl *Applier) AtomicCutOverMagicLock(sessionIdChan chan int64, tableLocked chan<- error, okToUnlockTable <-chan *AtomicCutOverRenameHandoff, tableUnlocked chan<- error, rename *atomicCutOverRename, conns *AtomicCutOverConns, prepareLock func(context.Context) error, afterUnlock func()) error {
 	// However this ends, this session can no longer KILL the RENAME session afterwards.
 	defer rename.releaseSession()
 
@@ -2145,6 +2146,9 @@ func (apl *Applier) AtomicCutOverMagicLock(sessionIdChan chan int64, tableLocked
 	)
 	query = `unlock /* gh-ost */ tables`
 	_, err = tx.Exec(query)
+	if err == nil && afterUnlock != nil {
+		afterUnlock()
+	}
 	// Recorded after the unlock, so that emitting it does not extend the lock.
 	if handoffOutcome != "" {
 		metrics.RecordCutOverRenameHandoff(apl.migrationContext.Metrics, handoffOutcome, handoffDuration)

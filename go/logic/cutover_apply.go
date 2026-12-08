@@ -18,8 +18,8 @@ var errCutOverApplyCommitUnknown = errors.New("cut-over binlog batch commit outc
 const cutOverApplyCommitGrace = 2 * time.Second
 
 type cutOverApplyCommit struct {
-	done   chan struct{}
 	cancel context.CancelFunc
+	timer  *time.Timer
 }
 
 // cutOverApply owns the reserved session while the serial apply worker uses it.
@@ -70,23 +70,28 @@ func (mgtr *Migrator) startCutOverApply(ctx context.Context, apply *cutOverApply
 	}
 }
 
-func (mgtr *Migrator) stopCutOverApply(apply *cutOverApply) error {
-	// The lock session has finished. Stop pre-COMMIT work immediately, but
-	// give a COMMIT already in flight time to return on the same connection.
+// stop prevents new work on the reserved session. A confirmed unlock gives
+// an in-flight COMMIT a grace period independent of lock-session cleanup.
+func (apply *cutOverApply) stop(grace time.Duration) {
 	apply.commitMu.Lock()
+	defer apply.commitMu.Unlock()
+	if apply.ctx.Err() != nil {
+		return
+	}
 	apply.cancel()
-	committing := apply.committing
-	apply.commitMu.Unlock()
-	if committing != nil {
-		timer := time.NewTimer(cutOverApplyCommitGrace)
-		select {
-		case <-committing.done:
-		case <-timer.C:
+	if committing := apply.committing; committing != nil {
+		if grace > 0 {
+			committing.timer = time.AfterFunc(grace, committing.cancel)
+		} else {
 			committing.cancel()
 		}
-		timer.Stop()
 	}
+}
 
+func (mgtr *Migrator) stopCutOverApply(apply *cutOverApply) error {
+	// The lock session has exited. If it never acknowledged UNLOCK, cancel
+	// now. Otherwise its callback already started stopping the worker.
+	apply.stop(0)
 	apply.mu.Lock()
 	defer apply.mu.Unlock()
 	mgtr.cutOverApply.CompareAndSwap(apply, nil)
@@ -145,14 +150,16 @@ func (apply *cutOverApply) commit(ctx context.Context) error {
 		return err
 	}
 	commitCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
-	committing := &cutOverApplyCommit{done: make(chan struct{}), cancel: cancel}
+	committing := &cutOverApplyCommit{cancel: cancel}
 	apply.committing = committing
 	apply.commitMu.Unlock()
 	defer func() {
 		cancel()
 		apply.commitMu.Lock()
+		if committing.timer != nil {
+			committing.timer.Stop()
+		}
 		apply.committing = nil
-		close(committing.done)
 		apply.commitMu.Unlock()
 	}()
 

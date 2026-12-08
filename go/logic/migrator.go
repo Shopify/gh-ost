@@ -1219,7 +1219,8 @@ func (mgtr *Migrator) atomicCutOver() (err error) {
 			}
 			return nil
 		}
-		lockSessionErr = mgtr.applier.AtomicCutOverMagicLock(lockOriginalSessionIdChan, tableLocked, okToUnlockTable, tableUnlocked, rename, conns, prepareLock)
+		afterUnlock := func() { apply.stop(cutOverApplyCommitGrace) }
+		lockSessionErr = mgtr.applier.AtomicCutOverMagicLock(lockOriginalSessionIdChan, tableLocked, okToUnlockTable, tableUnlocked, rename, conns, prepareLock, afterUnlock)
 		if lockSessionErr != nil {
 			mgtr.migrationContext.Log.Errore(lockSessionErr)
 		}

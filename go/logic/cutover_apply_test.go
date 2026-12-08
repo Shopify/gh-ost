@@ -14,12 +14,13 @@ import (
 // Stop the first lock attempt after the apply worker has acknowledged the handoff.
 type cutOverDrainTestLogger struct {
 	base.Logger
-	beforeLock chan struct{}
-	proceed    chan struct{}
-	locked     chan struct{}
-	onUnlock   func()
-	beforeOnce sync.Once
-	lockedOnce sync.Once
+	beforeLock    chan struct{}
+	proceed       chan struct{}
+	locked        chan struct{}
+	beforeUnlock  func()
+	onLockCleanup func()
+	beforeOnce    sync.Once
+	lockedOnce    sync.Once
 }
 
 func (l *cutOverDrainTestLogger) Infof(format string, args ...interface{}) {
@@ -33,8 +34,11 @@ func (l *cutOverDrainTestLogger) Infof(format string, args ...interface{}) {
 	if format == "Tables locked" {
 		l.lockedOnce.Do(func() { close(l.locked) })
 	}
-	if format == "Tables unlocked" && l.onUnlock != nil {
-		l.onUnlock()
+	if format == "Releasing lock from %s.%s, %s.%s" && l.beforeUnlock != nil {
+		l.beforeUnlock()
+	}
+	if format == "Reverting cut-over idle timeout to %d seconds" && l.onLockCleanup != nil {
+		l.onLockCleanup()
 	}
 }
 
@@ -66,8 +70,14 @@ func (suite *MigratorTestSuite) TestCutOverStopsAfterCommitGraceExpires() {
 	suite.testCutOverDrain("commit-expired")
 }
 
+func (suite *MigratorTestSuite) TestCutOverCommitGraceExpiresWhileLockCleanupStalls() {
+	suite.testCutOverDrain("commit-cleanup-stalled")
+}
+
 func (suite *MigratorTestSuite) testCutOverDrain(fault string) {
-	delayedCommit := fault == "commit-delayed" || fault == "commit-expired"
+	stallCleanup := fault == "commit-cleanup-stalled"
+	expireCommit := fault == "commit-expired" || stallCleanup
+	delayedCommit := fault == "commit-delayed" || expireCommit
 	commitFault := fault == "commit" || delayedCommit
 	blockApply := fault != "marker"
 	updatedID := 1
@@ -126,11 +136,21 @@ func (suite *MigratorTestSuite) testCutOverDrain(fault string) {
 	applyActiveOnUnlock := make(chan bool, 1)
 	if fault == "batch" || fault == "disconnect" || fault == "key-change" {
 		var captureUnlock sync.Once
-		logger.onUnlock = func() {
+		logger.beforeUnlock = func() {
 			captureUnlock.Do(func() {
 				apply := migrator.cutOverApply.Load()
 				applyActiveOnUnlock <- apply != nil && apply.ctx.Err() == nil
 			})
+		}
+	}
+	cleanupStarted := make(chan struct{})
+	cleanupProceed := make(chan struct{})
+	var releaseCleanupGate sync.Once
+	resumeCleanup := func() { releaseCleanupGate.Do(func() { close(cleanupProceed) }) }
+	if stallCleanup {
+		logger.onLockCleanup = func() {
+			close(cleanupStarted)
+			<-cleanupProceed
 		}
 	}
 	result := make(chan error, 1)
@@ -139,6 +159,7 @@ func (suite *MigratorTestSuite) testCutOverDrain(fault string) {
 	resumeLock := func() { releaseLockGate.Do(func() { close(logger.proceed) }) }
 	defer func() {
 		resumeLock()
+		resumeCleanup()
 		migration.CancelContext()
 		select {
 		case <-result:
@@ -228,12 +249,20 @@ func (suite *MigratorTestSuite) testCutOverDrain(fault string) {
 	suite.Require().NoError(err, "the original table stayed locked while cut-over SQL was blocked")
 	if delayedCommit {
 		assertSourceSchemaUnchanged()
-		if fault == "commit-expired" {
+		if expireCommit {
+			if stallCleanup {
+				select {
+				case <-cleanupStarted:
+				case <-ctx.Done():
+					suite.FailNow("the lock session did not start post-unlock cleanup")
+				}
+			}
 			select {
 			case <-commitCanceled:
 			case <-time.After(cutOverApplyCommitGrace + time.Second):
 				suite.FailNow("the outstanding COMMIT was not canceled when grace expired")
 			}
+			resumeCleanup()
 			select {
 			case err := <-result:
 				result <- err
