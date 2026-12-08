@@ -121,10 +121,11 @@ func TestCutOverThreadPoolPriorityAndRestoration(t *testing.T) {
 			}
 			db := gosql.OpenDB(connector)
 			defer db.Close()
-			db.SetMaxOpenConns(3)
-			db.SetMaxIdleConns(3)
+			db.SetMaxOpenConns(4)
+			db.SetMaxIdleConns(4)
 			apl := NewApplier(newTestMigrationContext())
 			apl.cutOverDB = db
+			apl.cutOverApplyDB = db
 			logger := &cutOverThreadPoolPriorityLogger{Logger: apl.migrationContext.Log}
 			apl.migrationContext.Log = logger
 			for attempt := 0; attempt < 2; attempt++ {
@@ -132,7 +133,7 @@ func TestCutOverThreadPoolPriorityAndRestoration(t *testing.T) {
 				require.NoError(t, err)
 				conns.Release()
 			}
-			require.Len(t, connector.connections, 3, "cleanup must release the connections back to the pool")
+			require.Len(t, connector.connections, 4, "cleanup must release the connections back to the pool")
 			for _, session := range connector.connections {
 				if tc.wantSet {
 					require.Equal(t, []string{
@@ -148,7 +149,7 @@ func TestCutOverThreadPoolPriorityAndRestoration(t *testing.T) {
 				}
 			}
 			if tc.wantSet {
-				require.Len(t, logger.messages, 6)
+				require.Len(t, logger.messages, 8)
 				for _, message := range logger.messages {
 					require.Equal(t, "Enabled thread_pool_high_prio_mode=statements for atomic cut-over session (previous value: "+tc.mode+")", message)
 				}
@@ -179,6 +180,7 @@ func TestCutOverThreadPoolPriorityErrors(t *testing.T) {
 			defer db.Close()
 			apl := NewApplier(newTestMigrationContext())
 			apl.cutOverDB = db
+			apl.cutOverApplyDB = db
 			logger := &cutOverThreadPoolPriorityLogger{Logger: apl.migrationContext.Log}
 			apl.migrationContext.Log = logger
 
@@ -219,6 +221,7 @@ func TestCutOverThreadPoolPriorityRestoredAfterReservationCancellation(t *testin
 	defer db.Close()
 	apl := NewApplier(newTestMigrationContext())
 	apl.cutOverDB = db
+	apl.cutOverApplyDB = db
 
 	conns, err := apl.ReserveAtomicCutOverConns(ctx)
 	require.ErrorIs(t, err, context.Canceled)

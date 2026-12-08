@@ -37,8 +37,8 @@ func TestCutOverThreadPoolPriorityIntegration(t *testing.T) {
 			db, err := gosql.Open("mysql", dsn)
 			require.NoError(t, err)
 			defer db.Close()
-			db.SetMaxOpenConns(3)
-			db.SetMaxIdleConns(3)
+			db.SetMaxOpenConns(4)
+			db.SetMaxIdleConns(4)
 			killDB, err := gosql.Open("mysql", dsn)
 			require.NoError(t, err)
 			defer killDB.Close()
@@ -46,6 +46,7 @@ func TestCutOverThreadPoolPriorityIntegration(t *testing.T) {
 
 			apl := NewApplier(newTestMigrationContext())
 			apl.cutOverDB = db
+			apl.cutOverApplyDB = db
 			apl.killDB = killDB
 			readMode := func(conn *gosql.Conn) string {
 				var name, mode string
@@ -69,7 +70,7 @@ func TestCutOverThreadPoolPriorityIntegration(t *testing.T) {
 				return conn
 			}
 			originalModes := make(map[int64]string)
-			initial := []*gosql.Conn{reserve(db), reserve(db), reserve(db), reserve(killDB)}
+			initial := []*gosql.Conn{reserve(db), reserve(db), reserve(db), reserve(db), reserve(killDB)}
 			for _, conn := range initial {
 				originalModes[sessionID(conn)] = readMode(conn)
 				require.NoError(t, conn.Close())
@@ -81,7 +82,7 @@ func TestCutOverThreadPoolPriorityIntegration(t *testing.T) {
 				kill, restoreKill, err := apl.reserveKillConn()
 				require.NoError(t, err)
 				t.Cleanup(func() { _ = kill.Close() })
-				for _, conn := range []*gosql.Conn{conns.Lock, conns.Rename, conns.Checks, kill} {
+				for _, conn := range []*gosql.Conn{conns.Lock, conns.Rename, conns.Checks, conns.Apply, kill} {
 					original, reused := originalModes[sessionID(conn)]
 					require.True(t, reused, "reservation must reuse a session with a recorded original value")
 					want := original
@@ -95,7 +96,7 @@ func TestCutOverThreadPoolPriorityIntegration(t *testing.T) {
 				restoreKill(ctx)
 				require.NoError(t, kill.Close())
 
-				released := []*gosql.Conn{reserve(db), reserve(db), reserve(db), reserve(killDB)}
+				released := []*gosql.Conn{reserve(db), reserve(db), reserve(db), reserve(db), reserve(killDB)}
 				for _, conn := range released {
 					original, reused := originalModes[sessionID(conn)]
 					require.True(t, reused, "restoration must preserve a healthy session")

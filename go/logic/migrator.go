@@ -101,6 +101,7 @@ type Migrator struct {
 	//  excessive work happens at the end of the iteration as new copy-jobs arrive before realizing the copy is complete
 	copyRowsQueue    chan tableWriteFunc
 	applyEventsQueue chan *applyEventStruct
+	cutOverApply     atomic.Pointer[cutOverApply]
 
 	finishedMigrating int64
 
@@ -305,6 +306,12 @@ func (mgtr *Migrator) onChangelogStateEvent(dmlEntry *binlog.BinlogEntry) (err e
 			coords: dmlEntry.Coordinates.Clone(),
 		}
 		var applyEventFunc tableWriteFunc = func() error {
+			if apply := mgtr.cutOverApply.Load(); apply != nil {
+				if marker := apply.marker.Load(); marker != nil && *marker == changelogStateString {
+					// The worker has finished all batches for this attempt.
+					mgtr.cutOverApply.CompareAndSwap(apply, nil)
+				}
+			}
 			// Non-blocking send with overwrite-oldest semantics: if the buffer is
 			// full (receiver timed out on a previous attempt), drain the stale
 			// message first so the current sentinel is always delivered. This
@@ -983,24 +990,32 @@ func (mgtr *Migrator) cutOver() (err error) {
 // Inject the "AllEventsUpToLockProcessed" state hint, wait for it to appear in the binary logs,
 // make sure the queue is drained.
 func (mgtr *Migrator) waitForEventsUpToLock() error {
-	timeout := time.NewTimer(time.Second * time.Duration(mgtr.migrationContext.CutOverLockTimeoutSeconds))
+	return mgtr.waitForCutOverDrain(context.Background(), func(_ context.Context, value string) error {
+		_, err := mgtr.applier.WriteChangelogState(value)
+		return err
+	})
+}
+
+func (mgtr *Migrator) waitForCutOverDrain(ctx context.Context, writeMarker func(context.Context, string) error) error {
+	ctx, cancel := context.WithTimeout(ctx, time.Duration(mgtr.migrationContext.CutOverLockTimeoutSeconds)*time.Second)
+	defer cancel()
 
 	mgtr.migrationContext.MarkPointOfInterest()
 	waitForEventsUpToLockStartTime := time.Now()
 
 	allEventsUpToLockProcessedChallenge := fmt.Sprintf("%s:%d", string(AllEventsUpToLockProcessed), waitForEventsUpToLockStartTime.UnixNano())
 	mgtr.migrationContext.Log.Infof("Writing changelog state: %+v", allEventsUpToLockProcessedChallenge)
-	if _, err := mgtr.applier.WriteChangelogState(allEventsUpToLockProcessedChallenge); err != nil {
-		return err
+	if err := writeMarker(ctx, allEventsUpToLockProcessedChallenge); err != nil {
+		return fmt.Errorf("writing events-up-to-lock marker: %w", err)
 	}
 	mgtr.migrationContext.Log.Infof("Waiting for events up to lock")
 	atomic.StoreInt64(&mgtr.migrationContext.AllEventsUpToLockProcessedInjectedFlag, 1)
 	var lockProcessed *lockProcessedStruct
 	for found := false; !found; {
 		select {
-		case <-timeout.C:
+		case <-ctx.Done():
 			{
-				return mgtr.migrationContext.Log.Errorf("timeout while waiting for events up to lock")
+				return fmt.Errorf("waiting for events up to lock: %w", ctx.Err())
 			}
 		case lockProcessed = <-mgtr.allEventsUpToLockProcessed:
 			{
@@ -1139,6 +1154,18 @@ func (mgtr *Migrator) atomicCutOver() (err error) {
 	atomic.StoreInt64(&mgtr.migrationContext.InCutOverCriticalSectionFlag, 1)
 	defer atomic.StoreInt64(&mgtr.migrationContext.InCutOverCriticalSectionFlag, 0)
 
+	applyCtx, cancelApply := context.WithCancel(context.WithoutCancel(mgtr.migrationContext.GetContext()))
+	apply := &cutOverApply{ctx: applyCtx, cancel: cancelApply, conn: conns.Apply}
+	// This runs after the lock goroutine finishes, but before conns.Release.
+	defer func() {
+		if applyErr := mgtr.stopCutOverApply(apply); applyErr != nil {
+			err = applyErr
+		}
+	}()
+	if err := mgtr.startCutOverApply(apply); err != nil {
+		return fmt.Errorf("handing off cut-over apply connection before locking: %w", err)
+	}
+
 	// On a handoff, the lock session releases the lock as soon as the RENAME, if issued,
 	// takes the original table ahead of any queued DML, or can no longer run at all.
 	okToUnlockTable := make(chan *AtomicCutOverRenameHandoff, 4)
@@ -1194,7 +1221,10 @@ func (mgtr *Migrator) atomicCutOver() (err error) {
 	mgtr.migrationContext.Log.Infof("Session locking original & magic tables is %+v", lockOriginalSessionId)
 	// At this point we know the original table is locked.
 	// We know any newly incoming DML on original table is blocked.
-	if err := mgtr.waitForEventsUpToLock(); err != nil {
+	if err := mgtr.waitForCutOverDrain(mgtr.migrationContext.GetContext(), func(ctx context.Context, value string) error {
+		apply.marker.Store(&value)
+		return mgtr.applier.writeCutOverChangelogState(ctx, conns.Checks, value)
+	}); err != nil {
 		return mgtr.migrationContext.Log.Errore(err)
 	}
 
@@ -1940,7 +1970,7 @@ func (mgtr *Migrator) onApplyEventStruct(eventStruct *applyEventStruct) error {
 		}
 		// Create a task to apply the DML event; this will be execute by executeWriteFuncs()
 		var applyEventFunc tableWriteFunc = func() error {
-			return mgtr.applier.ApplyDMLEventQueries(dmlEvents)
+			return mgtr.applyDMLEventBatch(dmlEvents)
 		}
 		if err := mgtr.retryOperation(applyEventFunc); err != nil {
 			return mgtr.migrationContext.Log.Errore(err)

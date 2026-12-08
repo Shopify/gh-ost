@@ -1559,7 +1559,7 @@ func (suite *ApplierTestSuite) TestReserveAtomicCutOverConns() {
 
 	sessionIds := func(conns *AtomicCutOverConns) []int64 {
 		var ids []int64
-		for _, conn := range []*gosql.Conn{conns.Lock, conns.Rename, conns.Checks} {
+		for _, conn := range []*gosql.Conn{conns.Lock, conns.Rename, conns.Checks, conns.Apply} {
 			var id int64
 			suite.Require().NoError(conn.QueryRowContext(ctx, "SELECT CONNECTION_ID()").Scan(&id))
 			ids = append(ids, id)
@@ -1571,7 +1571,7 @@ func (suite *ApplierTestSuite) TestReserveAtomicCutOverConns() {
 	first, err := h.applier.ReserveAtomicCutOverConns(ctx)
 	suite.Require().NoError(err)
 	firstIds := sessionIds(first)
-	suite.Require().Len(slices.Compact(slices.Sorted(slices.Values(firstIds))), 3)
+	suite.Require().Len(slices.Compact(slices.Sorted(slices.Values(firstIds))), 4)
 	first.Release()
 
 	// The server drops the idle connections.
@@ -1631,7 +1631,7 @@ func (suite *ApplierTestSuite) TestReserveAtomicCutOverConnsProtectsEverySession
 	conns, err := applier.ReserveAtomicCutOverConns(ctx)
 	suite.Require().NoError(err)
 	defer conns.Release()
-	for name, conn := range map[string]*gosql.Conn{"lock": conns.Lock, "rename": conns.Rename, "checks": conns.Checks} {
+	for name, conn := range map[string]*gosql.Conn{"lock": conns.Lock, "rename": conns.Rename, "checks": conns.Checks, "apply": conns.Apply} {
 		var waitTimeout int64
 		suite.Require().NoError(conn.QueryRowContext(ctx, "SELECT @@SESSION.wait_timeout").Scan(&waitTimeout), name)
 		suite.Require().Equal(applier.reservedSessionIdleTimeoutSeconds(), waitTimeout, name)

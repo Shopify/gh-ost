@@ -1,0 +1,122 @@
+package logic
+
+import (
+	"context"
+	gosql "database/sql"
+	"database/sql/driver"
+	"errors"
+	"fmt"
+	"sync"
+	"sync/atomic"
+
+	"github.com/github/gh-ost/go/binlog"
+)
+
+var errCutOverApplyCommitUnknown = errors.New("cut-over binlog batch commit outcome is unknown")
+
+// cutOverApply owns the reserved session while the serial apply worker uses it.
+// Cancellation is independent of the migration context so cleanup can unlock first.
+type cutOverApply struct {
+	ctx    context.Context //nolint:containedctx // The worker and cut-over cleanup share this attempt lifetime.
+	cancel context.CancelFunc
+	conn   *gosql.Conn
+	marker atomic.Pointer[string]
+	mu     sync.Mutex
+	err    error
+}
+
+func (mgtr *Migrator) startCutOverApply(apply *cutOverApply) error {
+	ctx, cancel := context.WithTimeout(mgtr.migrationContext.GetContext(), reserveAtomicCutOverConnsTimeout)
+	defer cancel()
+	ready := make(chan struct{})
+	handoff := tableWriteFunc(func() error {
+		apply.mu.Lock()
+		defer apply.mu.Unlock()
+		if apply.ctx.Err() == nil {
+			mgtr.cutOverApply.Store(apply)
+			close(ready)
+		}
+		return nil
+	})
+	select {
+	case mgtr.applyEventsQueue <- newApplyEventStructByFunc(&handoff):
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	select {
+	case <-ready:
+		return ctx.Err()
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (mgtr *Migrator) stopCutOverApply(apply *cutOverApply) error {
+	apply.cancel()
+	apply.mu.Lock()
+	defer apply.mu.Unlock()
+	mgtr.cutOverApply.CompareAndSwap(apply, nil)
+	return apply.err
+}
+
+func (mgtr *Migrator) applyDMLEventBatch(events []*binlog.BinlogDMLEvent) error {
+	if apply := mgtr.cutOverApply.Load(); apply != nil {
+		apply.mu.Lock()
+		if apply.ctx.Err() == nil {
+			err := mgtr.applier.applyDMLEventQueries(apply.ctx, apply.conn, events, true)
+			if errors.Is(err, errCutOverApplyCommitUnknown) {
+				apply.err = err
+				mgtr.abort(err)
+			}
+			apply.mu.Unlock()
+			return err
+		}
+		apply.mu.Unlock()
+	}
+	return mgtr.applier.ApplyDMLEventQueries(events)
+}
+
+// Tests can simulate the server committing but the client losing the response.
+var execCutOverCommit = func(ctx context.Context, conn *gosql.Conn) error {
+	_, err := conn.ExecContext(ctx, "COMMIT")
+	return err
+}
+
+// Only the reserved connection needs cancellable transaction finalization.
+// database/sql has no CommitContext or RollbackContext.
+func beginDMLBatch(ctx context.Context, conn *gosql.Conn, cutOver bool) (dmlBatchQuerier, func() error, func(), error) {
+	if !cutOver {
+		tx, err := conn.BeginTx(ctx, nil)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		return tx, tx.Commit, func() { _ = tx.Rollback() }, nil
+	}
+
+	discard := func() { _ = conn.Raw(func(any) error { return driver.ErrBadConn }) }
+	if _, err := conn.ExecContext(ctx, "START TRANSACTION"); err != nil {
+		discard()
+		return nil, nil, nil, err
+	}
+	finished := false
+	commit := func() error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		// Once COMMIT has been sent an I/O error cannot prove it rolled back.
+		finished = true
+		if err := execCutOverCommit(ctx, conn); err != nil {
+			discard()
+			return fmt.Errorf("%w: %w", errCutOverApplyCommitUnknown, err)
+		}
+		return nil
+	}
+	rollback := func() {
+		if !finished {
+			if _, err := conn.ExecContext(ctx, "ROLLBACK"); err != nil {
+				discard()
+			}
+		}
+	}
+	return conn, commit, rollback, nil
+}

@@ -83,21 +83,20 @@ var execKill = func(ctx context.Context, conn *gosql.Conn, query string) error {
 }
 
 // AtomicCutOverConns are the connections an atomic cut-over attempt uses while the original
-// table is locked: for the lock session, the RENAME, and the checks in between. They are
-// reserved, and checked to be alive, before the table is locked, from a pool of their own.
-// So while the table is locked, nothing has to log in, which can be slow on an overloaded
-// server, and nothing waits for the applier's small shared pool, which heartbeats and event
-// application also use.
+// table is locked: the lock, RENAME, marker and checks, and binlog apply. They are
+// reserved before the table is locked to avoid logging in or waiting on the shared pool
+// while writes are blocked. The lock session reserves a separate kill connection.
 type AtomicCutOverConns struct {
 	Lock   *gosql.Conn
 	Rename *gosql.Conn
 	Checks *gosql.Conn
+	Apply  *gosql.Conn
 	// restores undo the changes to each reserved session.
 	restores []func(context.Context)
 }
 
 // Release restores the sessions before returning them to the pool. The lock and
-// RENAME goroutines must have finished their transactions first.
+// RENAME goroutines and the apply worker must have finished with them first.
 func (c *AtomicCutOverConns) Release() {
 	// The reservation context has ended by now.
 	c.release(context.Background())
@@ -110,7 +109,7 @@ func (c *AtomicCutOverConns) release(ctx context.Context) {
 	for _, restore := range c.restores {
 		restore(ctx)
 	}
-	for _, conn := range []*gosql.Conn{c.Lock, c.Rename, c.Checks} {
+	for _, conn := range []*gosql.Conn{c.Lock, c.Rename, c.Checks, c.Apply} {
 		if conn != nil {
 			_ = conn.Close()
 		}
@@ -360,9 +359,9 @@ type Applier struct {
 	processListFromThreads atomic.Bool
 	processListIndexed     atomic.Bool
 
-	// cutOverDB is the pool that atomic cut-over connections are reserved from; see
-	// ReserveAtomicCutOverConns.
-	cutOverDB *gosql.DB
+	// The apply connection has its own pool so batch session settings stay with it.
+	cutOverDB      *gosql.DB
+	cutOverApplyDB *gosql.DB
 }
 
 func NewApplier(migrationContext *base.MigrationContext) *Applier {
@@ -1205,6 +1204,12 @@ func (apl *Applier) DropGhostTable() error {
 // WriteChangelog writes a value to the changelog table.
 // It returns the hint as given, for convenience
 func (apl *Applier) WriteChangelog(hint, value string) (string, error) {
+	return apl.writeChangelog(func(query string, args ...any) (gosql.Result, error) {
+		return sqlutils.ExecNoPrepare(apl.db, query, args...)
+	}, hint, value)
+}
+
+func (apl *Applier) writeChangelog(exec func(string, ...any) (gosql.Result, error), hint, value string) (string, error) {
 	explicitId := 0
 	switch hint {
 	case "heartbeat":
@@ -1227,7 +1232,7 @@ func (apl *Applier) WriteChangelog(hint, value string) (string, error) {
 		sql.EscapeName(apl.migrationContext.DatabaseName),
 		sql.EscapeName(apl.migrationContext.GetChangelogTableName()),
 	)
-	_, err := sqlutils.ExecNoPrepare(apl.db, query, explicitId, hint, value)
+	_, err := exec(query, explicitId, hint, value)
 	return hint, err
 }
 
@@ -1238,6 +1243,18 @@ func (apl *Applier) WriteAndLogChangelog(hint, value string) (string, error) {
 
 func (apl *Applier) WriteChangelogState(value string) (string, error) {
 	return apl.WriteAndLogChangelog("state", value)
+}
+
+// writeCutOverChangelogState uses the check session before the RENAME starts.
+func (apl *Applier) writeCutOverChangelogState(ctx context.Context, conn *gosql.Conn, value string) error {
+	exec := func(query string, args ...any) (gosql.Result, error) {
+		return conn.ExecContext(ctx, query, args...)
+	}
+	if _, err := apl.writeChangelog(exec, "state", value); err != nil {
+		return err
+	}
+	_, err := apl.writeChangelog(exec, fmt.Sprintf("state at %d", time.Now().UnixNano()), value)
+	return err
 }
 
 // WriteCheckpoint writes a checkpoint to the _ghk table.
@@ -1806,13 +1823,26 @@ func (apl *Applier) ReserveAtomicCutOverConns(ctx context.Context) (*AtomicCutOv
 		db.SetMaxIdleConns(count)
 		apl.cutOverDB = db
 	}
+	if apl.cutOverApplyDB == nil {
+		db, err := mysql.OpenDB(apl.connectionConfig.GetDBUri(apl.migrationContext.DatabaseName) + "&multiStatements=true")
+		if err != nil {
+			return nil, fmt.Errorf("failed to open cut-over apply connection pool: %w", err)
+		}
+		db.SetMaxOpenConns(1)
+		db.SetMaxIdleConns(1)
+		apl.cutOverApplyDB = db
+	}
 	ctx, cancel := context.WithTimeout(ctx, reserveAtomicCutOverConnsTimeout)
 	defer cancel()
 	conns := &AtomicCutOverConns{}
-	slots := []**gosql.Conn{&conns.Lock, &conns.Rename, &conns.Checks}
+	slots := []**gosql.Conn{&conns.Lock, &conns.Rename, &conns.Checks, &conns.Apply}
 	var lastErr error
-	for attempt := 0; len(slots) > 0 && attempt < 2*count; attempt++ {
-		conn, err := apl.cutOverDB.Conn(ctx)
+	for attempt := 0; len(slots) > 0 && attempt < 2*(count+1); attempt++ {
+		db := apl.cutOverDB
+		if slots[0] == &conns.Apply {
+			db = apl.cutOverApplyDB
+		}
+		conn, err := db.Conn(ctx)
 		if err != nil {
 			conns.release(ctx)
 			return nil, fmt.Errorf("failed to reserve cut-over connections: %w", err)
@@ -2421,7 +2451,11 @@ func (apl *Applier) buildDMLEventQuery(dmlEvent *binlog.BinlogDMLEvent) []*dmlBu
 // interleaved after each statement to detect warnings from any statement in the batch.
 // This is used when PanicOnWarnings is enabled to ensure warnings from middle statements
 // are not lost (SHOW WARNINGS only shows warnings from the last statement in a multi-statement batch).
-func (apl *Applier) executeBatchWithWarningChecking(ctx context.Context, tx *gosql.Tx, buildResults []*dmlBuildResult) (int64, error) {
+type dmlBatchQuerier interface {
+	QueryContext(context.Context, string, ...any) (*gosql.Rows, error)
+}
+
+func (apl *Applier) executeBatchWithWarningChecking(ctx context.Context, tx dmlBatchQuerier, buildResults []*dmlBuildResult) (int64, error) {
 	// Build query with interleaved SHOW WARNINGS: stmt1; SHOW WARNINGS; stmt2; SHOW WARNINGS; ...
 	var queryBuilder strings.Builder
 	args := make([]interface{}, 0)
@@ -2520,37 +2554,36 @@ func (apl *Applier) executeBatchWithWarningChecking(ctx context.Context, tx *gos
 
 // ApplyDMLEventQueries applies multiple DML queries onto the _ghost_ table
 func (apl *Applier) ApplyDMLEventQueries(dmlEvents [](*binlog.BinlogDMLEvent)) error {
-	var totalDelta int64
 	ctx := context.Background()
+	conn, err := apl.db.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	return apl.applyDMLEventQueries(ctx, conn, dmlEvents, false)
+}
 
+func (apl *Applier) applyDMLEventQueries(ctx context.Context, conn *gosql.Conn, dmlEvents []*binlog.BinlogDMLEvent, cutOver bool) error {
+	var totalDelta int64
 	err := func() error {
-		conn, err := apl.db.Conn(ctx)
-		if err != nil {
-			return err
-		}
-		defer conn.Close()
-
 		sessionQuery := "SET /* gh-ost */ SESSION time_zone = '+00:00'"
 		sessionQuery = fmt.Sprintf("%s, %s", sessionQuery, apl.generateSqlModeQuery())
 		if _, err := conn.ExecContext(ctx, sessionQuery); err != nil {
 			return err
 		}
 
-		tx, err := conn.BeginTx(ctx, nil)
+		batch, commit, rollback, err := beginDMLBatch(ctx, conn, cutOver)
 		if err != nil {
 			return err
 		}
-		rollback := func(err error) error {
-			tx.Rollback()
-			return err
-		}
+		defer rollback()
 
 		buildResults := make([]*dmlBuildResult, 0, len(dmlEvents))
 		nArgs := 0
 		for _, dmlEvent := range dmlEvents {
 			for _, buildResult := range apl.buildDMLEventQuery(dmlEvent) {
 				if buildResult.err != nil {
-					return rollback(buildResult.err)
+					return buildResult.err
 				}
 				nArgs += len(buildResult.args)
 				buildResults = append(buildResults, buildResult)
@@ -2562,10 +2595,10 @@ func (apl *Applier) ApplyDMLEventQueries(dmlEvents [](*binlog.BinlogDMLEvent)) e
 		// multi-statement query, so we interleave SHOW WARNINGS after each DML statement.
 		if apl.migrationContext.PanicOnWarnings {
 			queryStartTime := time.Now()
-			totalDelta, err = apl.executeBatchWithWarningChecking(ctx, tx, buildResults)
+			totalDelta, err = apl.executeBatchWithWarningChecking(ctx, batch, buildResults)
 			metrics.RecordQueryDuration(apl.migrationContext.Metrics, "target", "binlog_apply", time.Since(queryStartTime), err)
 			if err != nil {
-				return rollback(err)
+				return err
 			}
 		} else {
 			// Fast path: batch together DML queries into multi-statements to minimize network trips.
@@ -2606,14 +2639,11 @@ func (apl *Applier) ApplyDMLEventQueries(dmlEvents [](*binlog.BinlogDMLEvent)) e
 
 			metrics.RecordQueryDuration(apl.migrationContext.Metrics, "target", "binlog_apply", time.Since(queryStartTime), execErr)
 			if execErr != nil {
-				return rollback(execErr)
+				return execErr
 			}
 		}
 
-		if err := tx.Commit(); err != nil {
-			return err
-		}
-		return nil
+		return commit()
 	}()
 
 	if err != nil {
@@ -2638,6 +2668,9 @@ func (apl *Applier) Teardown() {
 	}
 	if apl.cutOverDB != nil {
 		apl.cutOverDB.Close()
+	}
+	if apl.cutOverApplyDB != nil {
+		apl.cutOverApplyDB.Close()
 	}
 	atomic.StoreInt64(&apl.finishedMigrating, 1)
 }
