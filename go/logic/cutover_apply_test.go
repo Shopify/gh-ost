@@ -46,6 +46,10 @@ func (suite *MigratorTestSuite) TestCutOverUnlocksWhenApplyBatchStalls() {
 	suite.testCutOverDrain("batch")
 }
 
+func (suite *MigratorTestSuite) TestCutOverRetryRemovesOldMigrationKey() {
+	suite.testCutOverDrain("key-change")
+}
+
 func (suite *MigratorTestSuite) TestCutOverRetriesAfterApplyDisconnectsBeforeCommit() {
 	suite.testCutOverDrain("disconnect")
 }
@@ -56,6 +60,10 @@ func (suite *MigratorTestSuite) TestCutOverStopsOnUnknownApplyCommit() {
 
 func (suite *MigratorTestSuite) testCutOverDrain(fault string) {
 	blockApply := fault != "marker"
+	updatedID := 1
+	if fault == "key-change" {
+		updatedID = 3
+	}
 	commitCount := make(chan struct{}, 4)
 	if fault == "commit" {
 		original := execCutOverCommit
@@ -95,7 +103,7 @@ func (suite *MigratorTestSuite) testCutOverDrain(fault string) {
 	migration.Log = logger
 	migrator := NewMigrator(migration, "test")
 	applyActiveOnUnlock := make(chan bool, 1)
-	if fault == "batch" || fault == "disconnect" {
+	if fault == "batch" || fault == "disconnect" || fault == "key-change" {
 		var captureUnlock sync.Once
 		logger.onUnlock = func() {
 			captureUnlock.Do(func() {
@@ -141,7 +149,7 @@ func (suite *MigratorTestSuite) testCutOverDrain(fault string) {
 		apply := migrator.cutOverApply.Load()
 		suite.Require().NotNil(apply, "the apply worker must acknowledge handoff before locking")
 		suite.Require().NoError(apply.conn.QueryRowContext(ctx, "SELECT CONNECTION_ID()").Scan(&applySession))
-		_, err := suite.db.ExecContext(ctx, "UPDATE "+getTestTableName()+" SET value = 7 WHERE id = 1")
+		_, err := suite.db.ExecContext(ctx, "UPDATE "+getTestTableName()+" SET id = ?, value = 7 WHERE id = 1", updatedID)
 		suite.Require().NoError(err)
 		suite.waitForCutOverRowLock(ctx, table, applySession)
 	}
@@ -209,8 +217,13 @@ func (suite *MigratorTestSuite) testCutOverDrain(fault string) {
 	suite.Require().NoError(suite.db.QueryRow("SELECT value FROM " + getTestTableName() + " WHERE id = 2").Scan(&value))
 	suite.Require().Equal(11, value)
 	if blockApply {
-		suite.Require().NoError(suite.db.QueryRow("SELECT value FROM " + getTestTableName() + " WHERE id = 1").Scan(&value))
+		suite.Require().NoError(suite.db.QueryRowContext(ctx, "SELECT value FROM "+getTestTableName()+" WHERE id = ?", updatedID).Scan(&value))
 		suite.Require().Equal(7, value)
+	}
+	if updatedID != 1 {
+		var oldRows int
+		suite.Require().NoError(suite.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM "+getTestTableName()+" WHERE id = 1").Scan(&oldRows))
+		suite.Require().Zero(oldRows, "the successful retry must delete the old key as well as insert the new one")
 	}
 }
 

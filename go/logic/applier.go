@@ -2057,6 +2057,12 @@ func (apl *Applier) AtomicCutOverMagicLock(sessionIdChan chan int64, tableLocked
 
 	refreshCtx, cancelRefresh := context.WithTimeout(apl.migrationContext.GetContext(), reserveAtomicCutOverConnsTimeout)
 	err = prepareLock(refreshCtx)
+	if err == nil {
+		// The KILL session has been idle while the apply worker prepared.
+		if pingErr := killConn.PingContext(refreshCtx); pingErr != nil {
+			err = fmt.Errorf("reserved cut-over KILL connection was lost before locking the table: %w", pingErr)
+		}
+	}
 	cancelRefresh()
 	if err != nil {
 		tableLocked <- err
@@ -2431,12 +2437,12 @@ func (apl *Applier) buildDMLEventQuery(dmlEvent *binlog.BinlogDMLEvent) []*dmlBu
 	case binlog.UpdateDML:
 		{
 			if _, isModified := apl.updateModifiesUniqueKeyColumns(dmlEvent); isModified {
-				results := make([]*dmlBuildResult, 0, 2)
-				dmlEvent.DML = binlog.DeleteDML
-				results = append(results, apl.buildDMLEventQuery(dmlEvent)...)
-				dmlEvent.DML = binlog.InsertDML
-				results = append(results, apl.buildDMLEventQuery(dmlEvent)...)
-				return results
+				// Keep the original UPDATE intact so a rolled-back batch can be retried.
+				event := *dmlEvent
+				event.DML = binlog.DeleteDML
+				results := apl.buildDMLEventQuery(&event)
+				event.DML = binlog.InsertDML
+				return append(results, apl.buildDMLEventQuery(&event)...)
 			}
 			query, updateArgs, err := apl.dmlUpdateQueryBuilder.BuildQuery(dmlEvent.NewColumnValues.AbstractValues(), dmlEvent.WhereColumnValues.AbstractValues())
 			args := sqlutils.Args()
