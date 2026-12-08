@@ -2566,10 +2566,10 @@ func (apl *Applier) ApplyDMLEventQueries(dmlEvents [](*binlog.BinlogDMLEvent)) e
 		return err
 	}
 	defer conn.Close()
-	return apl.applyDMLEventQueries(ctx, conn, dmlEvents, false)
+	return apl.applyDMLEventQueries(ctx, conn, dmlEvents, nil)
 }
 
-func (apl *Applier) applyDMLEventQueries(ctx context.Context, conn *gosql.Conn, dmlEvents []*binlog.BinlogDMLEvent, cutOver bool) error {
+func (apl *Applier) applyDMLEventQueries(ctx context.Context, conn *gosql.Conn, dmlEvents []*binlog.BinlogDMLEvent, apply *cutOverApply) error {
 	var totalDelta int64
 	err := func() error {
 		sessionQuery := "SET /* gh-ost */ SESSION time_zone = '+00:00'"
@@ -2578,7 +2578,7 @@ func (apl *Applier) applyDMLEventQueries(ctx context.Context, conn *gosql.Conn, 
 			return err
 		}
 
-		batch, commit, rollback, err := beginDMLBatch(ctx, conn, cutOver)
+		batch, commit, rollback, err := beginDMLBatch(ctx, conn, apply)
 		if err != nil {
 			return err
 		}

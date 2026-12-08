@@ -1028,13 +1028,16 @@ func (mgtr *Migrator) waitForCutOverDrain(ctx context.Context, writeMarker func(
 				if lockProcessed.state == allEventsUpToLockProcessedChallenge {
 					mgtr.migrationContext.Log.Infof("Waiting for events up to lock: got %s", lockProcessed.state)
 					found = true
-					mgtr.lastLockProcessed = lockProcessed
 				} else {
 					mgtr.migrationContext.Log.Infof("Waiting for events up to lock: skipping %s", lockProcessed.state)
 				}
 			}
 		}
 	}
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("waiting for events up to lock: %w", err)
+	}
+	mgtr.lastLockProcessed = lockProcessed
 	waitForEventsUpToLockDuration := time.Since(waitForEventsUpToLockStartTime)
 
 	mgtr.migrationContext.Log.Infof("Done waiting for events up to lock; duration=%+v", waitForEventsUpToLockDuration)

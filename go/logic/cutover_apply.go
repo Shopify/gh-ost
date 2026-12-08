@@ -8,11 +8,19 @@ import (
 	"fmt"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/github/gh-ost/go/binlog"
 )
 
 var errCutOverApplyCommitUnknown = errors.New("cut-over binlog batch commit outcome is unknown")
+
+const cutOverApplyCommitGrace = 2 * time.Second
+
+type cutOverApplyCommit struct {
+	done   chan struct{}
+	cancel context.CancelFunc
+}
 
 // cutOverApply owns the reserved session while the serial apply worker uses it.
 // Cancellation is independent of the migration context so cleanup can unlock first.
@@ -24,6 +32,9 @@ type cutOverApply struct {
 	failed chan error
 	mu     sync.Mutex
 	err    error
+
+	commitMu   sync.Mutex
+	committing *cutOverApplyCommit
 }
 
 // The worker refreshes the connections between batches, then takes ownership
@@ -60,7 +71,22 @@ func (mgtr *Migrator) startCutOverApply(ctx context.Context, apply *cutOverApply
 }
 
 func (mgtr *Migrator) stopCutOverApply(apply *cutOverApply) error {
+	// The lock session has finished. Stop pre-COMMIT work immediately, but
+	// give a COMMIT already in flight time to return on the same connection.
+	apply.commitMu.Lock()
 	apply.cancel()
+	committing := apply.committing
+	apply.commitMu.Unlock()
+	if committing != nil {
+		timer := time.NewTimer(cutOverApplyCommitGrace)
+		select {
+		case <-committing.done:
+		case <-timer.C:
+			committing.cancel()
+		}
+		timer.Stop()
+	}
+
 	apply.mu.Lock()
 	defer apply.mu.Unlock()
 	mgtr.cutOverApply.CompareAndSwap(apply, nil)
@@ -71,7 +97,7 @@ func (mgtr *Migrator) applyDMLEventBatch(events []*binlog.BinlogDMLEvent) error 
 	if apply := mgtr.cutOverApply.Load(); apply != nil {
 		apply.mu.Lock()
 		if apply.ctx.Err() == nil {
-			err := mgtr.applier.applyDMLEventQueries(apply.ctx, apply.conn, events, true)
+			err := mgtr.applier.applyDMLEventQueries(apply.ctx, apply.conn, events, apply)
 			if errors.Is(err, errCutOverApplyCommitUnknown) {
 				apply.err = err
 				mgtr.abort(err)
@@ -112,10 +138,35 @@ var execCutOverCommit = func(ctx context.Context, conn *gosql.Conn) error {
 	return err
 }
 
+func (apply *cutOverApply) commit(ctx context.Context) error {
+	apply.commitMu.Lock()
+	if err := ctx.Err(); err != nil {
+		apply.commitMu.Unlock()
+		return err
+	}
+	commitCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	committing := &cutOverApplyCommit{done: make(chan struct{}), cancel: cancel}
+	apply.committing = committing
+	apply.commitMu.Unlock()
+	defer func() {
+		cancel()
+		apply.commitMu.Lock()
+		apply.committing = nil
+		close(committing.done)
+		apply.commitMu.Unlock()
+	}()
+
+	// Once COMMIT is attempted, an I/O error cannot prove it rolled back.
+	if err := execCutOverCommit(commitCtx, apply.conn); err != nil {
+		return fmt.Errorf("%w: %w", errCutOverApplyCommitUnknown, err)
+	}
+	return nil
+}
+
 // Only the reserved connection needs cancellable transaction finalization.
 // database/sql has no CommitContext or RollbackContext.
-func beginDMLBatch(ctx context.Context, conn *gosql.Conn, cutOver bool) (dmlBatchQuerier, func() error, func(), error) {
-	if !cutOver {
+func beginDMLBatch(ctx context.Context, conn *gosql.Conn, apply *cutOverApply) (dmlBatchQuerier, func() error, func(), error) {
+	if apply == nil {
 		tx, err := conn.BeginTx(ctx, nil)
 		if err != nil {
 			return nil, nil, nil, err
@@ -130,16 +181,16 @@ func beginDMLBatch(ctx context.Context, conn *gosql.Conn, cutOver bool) (dmlBatc
 	}
 	finished := false
 	commit := func() error {
-		if err := ctx.Err(); err != nil {
+		err := apply.commit(ctx)
+		if errors.Is(err, errCutOverApplyCommitUnknown) {
+			discard()
+		} else if err != nil {
+			// Cleanup won the race to stop the worker before COMMIT began.
+			// Leave rollback responsible for retiring the transaction.
 			return err
 		}
-		// Once COMMIT has been sent an I/O error cannot prove it rolled back.
 		finished = true
-		if err := execCutOverCommit(ctx, conn); err != nil {
-			discard()
-			return fmt.Errorf("%w: %w", errCutOverApplyCommitUnknown, err)
-		}
-		return nil
+		return err
 	}
 	rollback := func() {
 		if !finished {

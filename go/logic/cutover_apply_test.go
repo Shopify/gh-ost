@@ -58,14 +58,26 @@ func (suite *MigratorTestSuite) TestCutOverStopsOnUnknownApplyCommit() {
 	suite.testCutOverDrain("commit")
 }
 
+func (suite *MigratorTestSuite) TestCutOverRetriesAfterCommitAcknowledgedDuringGrace() {
+	suite.testCutOverDrain("commit-delayed")
+}
+
+func (suite *MigratorTestSuite) TestCutOverStopsAfterCommitGraceExpires() {
+	suite.testCutOverDrain("commit-expired")
+}
+
 func (suite *MigratorTestSuite) testCutOverDrain(fault string) {
+	delayedCommit := fault == "commit-delayed" || fault == "commit-expired"
+	commitFault := fault == "commit" || delayedCommit
 	blockApply := fault != "marker"
 	updatedID := 1
 	if fault == "key-change" {
 		updatedID = 3
 	}
 	commitCount := make(chan struct{}, 4)
-	if fault == "commit" {
+	commitAck := make(chan struct{})
+	commitCanceled := make(chan struct{}, 1)
+	if commitFault {
 		original := execCutOverCommit
 		defer func() { execCutOverCommit = original }()
 		execCutOverCommit = func(ctx context.Context, conn *gosql.Conn) error {
@@ -73,6 +85,15 @@ func (suite *MigratorTestSuite) testCutOverDrain(fault string) {
 				return err
 			}
 			commitCount <- struct{}{}
+			if delayedCommit {
+				select {
+				case <-commitAck:
+					return nil
+				case <-ctx.Done():
+					commitCanceled <- struct{}{}
+					return ctx.Err()
+				}
+			}
 			return io.ErrUnexpectedEOF
 		}
 	}
@@ -166,10 +187,24 @@ func (suite *MigratorTestSuite) testCutOverDrain(fault string) {
 		_, err := suite.db.ExecContext(ctx, fmt.Sprintf("KILL %d", applySession))
 		suite.Require().NoError(err)
 	}
-	if fault == "commit" {
-		// The stalled statement can now finish. Its COMMIT reaches MySQL, but
-		// the injected client error must stop the attempt without replay.
+	assertSourceSchemaUnchanged := func() {
+		var sourceColumns int
+		suite.Require().NoError(suite.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM information_schema.columns
+			WHERE table_schema = ? AND table_name = ? AND column_name = 'foobar'`, migration.DatabaseName, migration.OriginalTableName).Scan(&sourceColumns))
+		suite.Require().Zero(sourceColumns)
+	}
+	if commitFault {
+		// Let COMMIT reach MySQL while the source table is locked.
 		suite.Require().NoError(blocker.Rollback())
+	}
+	if delayedCommit {
+		select {
+		case <-commitCount:
+		case <-ctx.Done():
+			suite.FailNow("the reserved batch did not commit")
+		}
+	}
+	if fault == "commit" {
 		select {
 		case err := <-result:
 			result <- err
@@ -178,22 +213,41 @@ func (suite *MigratorTestSuite) testCutOverDrain(fault string) {
 			suite.FailNow("migration did not stop after losing the COMMIT response")
 		}
 		suite.Require().Len(commitCount, 1)
-		var applied, sourceColumns int
+		var applied int
 		suite.Require().NoError(suite.db.QueryRowContext(ctx, "SELECT value FROM "+getTestGhostTableName()+" WHERE id = 1").Scan(&applied))
 		suite.Require().Equal(7, applied)
-		suite.Require().NoError(suite.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM information_schema.columns
-			WHERE table_schema = ? AND table_name = ? AND column_name = 'foobar'`, migration.DatabaseName, migration.OriginalTableName).Scan(&sourceColumns))
-		suite.Require().Zero(sourceColumns)
+		assertSourceSchemaUnchanged()
 		return
 	}
 
-	// The original table must become writable while the blocker is still held.
-	// If cut-over waits for the marker SQL or apply batch first, this times out.
+	// The original table must become writable while the row lock or COMMIT
+	// response is still withheld.
 	writeCtx, cancelWrite := context.WithTimeout(ctx, 2500*time.Millisecond)
 	defer cancelWrite()
 	_, err = suite.db.ExecContext(writeCtx, "UPDATE "+getTestTableName()+" SET value = 11 WHERE id = 2")
 	suite.Require().NoError(err, "the original table stayed locked while cut-over SQL was blocked")
-	if blockApply {
+	if delayedCommit {
+		assertSourceSchemaUnchanged()
+		if fault == "commit-expired" {
+			select {
+			case <-commitCanceled:
+			case <-time.After(cutOverApplyCommitGrace + time.Second):
+				suite.FailNow("the outstanding COMMIT was not canceled when grace expired")
+			}
+			select {
+			case err := <-result:
+				result <- err
+				suite.Require().ErrorIs(err, errCutOverApplyCommitUnknown)
+				suite.Require().ErrorIs(err, context.Canceled)
+			case <-ctx.Done():
+				suite.FailNow("migration did not abort when COMMIT grace expired")
+			}
+			suite.Require().Empty(commitCount)
+			assertSourceSchemaUnchanged()
+			return
+		}
+		close(commitAck)
+	} else if blockApply {
 		select {
 		case stillActive := <-applyActiveOnUnlock:
 			suite.Require().True(stillActive, "the apply connection was canceled before unlock")
@@ -204,7 +258,9 @@ func (suite *MigratorTestSuite) testCutOverDrain(fault string) {
 			return migrator.cutOverApply.Load() == nil
 		}, 2*time.Second, 10*time.Millisecond, "the stalled batch did not give back the reserved connection")
 	}
-	suite.Require().NoError(blocker.Rollback())
+	if !commitFault {
+		suite.Require().NoError(blocker.Rollback())
+	}
 
 	select {
 	case err := <-result:
