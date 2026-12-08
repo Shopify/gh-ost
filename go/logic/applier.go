@@ -83,42 +83,46 @@ var execKill = func(ctx context.Context, conn *gosql.Conn, query string) error {
 }
 
 // AtomicCutOverConns are the connections an atomic cut-over attempt uses while the original
-// table is locked: for the lock session, the RENAME, and the checks in between. They are
-// reserved, and checked to be alive, before the table is locked, from a pool of their own.
-// So while the table is locked, nothing has to log in, which can be slow on an overloaded
-// server, and nothing waits for the applier's small shared pool, which heartbeats and event
-// application also use.
+// table is locked: the lock, RENAME, marker and checks, and binlog apply. They are
+// reserved before the table is locked to avoid logging in or waiting on the shared pool
+// while writes are blocked. The lock session reserves a separate kill connection.
 type AtomicCutOverConns struct {
 	Lock   *gosql.Conn
 	Rename *gosql.Conn
 	Checks *gosql.Conn
-	// restores undo keepIdleSessionAlive on the connections.
+	Apply  *gosql.Conn
+	// restores undo the changes to each reserved session.
 	restores []func(context.Context)
 }
 
-// Release gives the connections back to their pool, with their idle timeouts restored. It
-// waits for transactions still open on them to end.
+// Release restores the sessions before returning them to the pool. The lock and
+// RENAME goroutines and the apply worker must have finished with them first.
 func (c *AtomicCutOverConns) Release() {
-	// Not tied to the reservation's context, which has ended by now.
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	// The reservation context has ended by now.
+	c.release(context.Background())
+}
+
+func (c *AtomicCutOverConns) release(ctx context.Context) {
+	// Cleanup must still run after a reservation timeout or cancellation.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
 	defer cancel()
 	for _, restore := range c.restores {
 		restore(ctx)
 	}
-	for _, conn := range []*gosql.Conn{c.Lock, c.Rename, c.Checks} {
+	for _, conn := range []*gosql.Conn{c.Lock, c.Rename, c.Checks, c.Apply} {
 		if conn != nil {
 			_ = conn.Close()
 		}
 	}
 }
 
-// Refresh checks that the reserved RENAME and check sessions are still alive, right before the
+// Refresh checks that the reserved RENAME, check, and apply sessions are still alive, right before the
 // table is locked. They have waited, idle, since they were reserved, possibly through a slow
 // creation of the magic table and login of the kill connection. Checking them also restarts
 // their idle timers, so that from then on their idle timeout only has to cover the lock
 // phase (see reservedSessionIdleTimeoutSeconds).
 func (c *AtomicCutOverConns) Refresh(ctx context.Context) error {
-	for _, conn := range []*gosql.Conn{c.Rename, c.Checks} {
+	for _, conn := range []*gosql.Conn{c.Rename, c.Checks, c.Apply} {
 		if err := conn.PingContext(ctx); err != nil {
 			return fmt.Errorf("a reserved cut-over connection was lost before locking the table: %w", err)
 		}
@@ -137,9 +141,8 @@ func (apl *Applier) reservedSessionIdleTimeoutSeconds() int64 {
 
 // keepIdleSessionAlive makes sure that the server keeps conn's session for at least minSeconds
 // of idleness: it raises the session's wait_timeout when it is lower. It returns a function
-// that restores the previous wait_timeout, before conn goes back to its pool; it is best
-// effort, as the connection may have been closed meanwhile, e.g. by a KILL. A reserved
-// session holds no lock while idle, so a longer idle timeout is harmless.
+// that restores the previous wait_timeout before conn goes back to its pool. If restoration
+// fails, the session is discarded.
 func keepIdleSessionAlive(ctx context.Context, conn *gosql.Conn, minSeconds int64) (restore func(context.Context), err error) {
 	var waitTimeout int64
 	if err := conn.QueryRowContext(ctx, `select /* gh-ost */ @@session.wait_timeout`).Scan(&waitTimeout); err != nil {
@@ -152,7 +155,9 @@ func keepIdleSessionAlive(ctx context.Context, conn *gosql.Conn, minSeconds int6
 		return nil, err
 	}
 	return func(ctx context.Context) {
-		_, _ = conn.ExecContext(ctx, fmt.Sprintf(`set /* gh-ost */ session wait_timeout:=%d`, waitTimeout))
+		if _, err := conn.ExecContext(ctx, fmt.Sprintf(`set /* gh-ost */ session wait_timeout:=%d`, waitTimeout)); err != nil {
+			_ = conn.Raw(func(any) error { return driver.ErrBadConn })
+		}
 	}, nil
 }
 
@@ -354,9 +359,9 @@ type Applier struct {
 	processListFromThreads atomic.Bool
 	processListIndexed     atomic.Bool
 
-	// cutOverDB is the pool that atomic cut-over connections are reserved from; see
-	// ReserveAtomicCutOverConns.
-	cutOverDB *gosql.DB
+	// The apply connection has its own pool so batch session settings stay with it.
+	cutOverDB      *gosql.DB
+	cutOverApplyDB *gosql.DB
 }
 
 func NewApplier(migrationContext *base.MigrationContext) *Applier {
@@ -1199,6 +1204,12 @@ func (apl *Applier) DropGhostTable() error {
 // WriteChangelog writes a value to the changelog table.
 // It returns the hint as given, for convenience
 func (apl *Applier) WriteChangelog(hint, value string) (string, error) {
+	return apl.writeChangelog(func(query string, args ...any) (gosql.Result, error) {
+		return sqlutils.ExecNoPrepare(apl.db, query, args...)
+	}, hint, value)
+}
+
+func (apl *Applier) writeChangelog(exec func(string, ...any) (gosql.Result, error), hint, value string) (string, error) {
 	explicitId := 0
 	switch hint {
 	case "heartbeat":
@@ -1221,7 +1232,7 @@ func (apl *Applier) WriteChangelog(hint, value string) (string, error) {
 		sql.EscapeName(apl.migrationContext.DatabaseName),
 		sql.EscapeName(apl.migrationContext.GetChangelogTableName()),
 	)
-	_, err := sqlutils.ExecNoPrepare(apl.db, query, explicitId, hint, value)
+	_, err := exec(query, explicitId, hint, value)
 	return hint, err
 }
 
@@ -1232,6 +1243,18 @@ func (apl *Applier) WriteAndLogChangelog(hint, value string) (string, error) {
 
 func (apl *Applier) WriteChangelogState(value string) (string, error) {
 	return apl.WriteAndLogChangelog("state", value)
+}
+
+// writeCutOverChangelogState uses the check session before the RENAME starts.
+func (apl *Applier) writeCutOverChangelogState(ctx context.Context, conn *gosql.Conn, value string) error {
+	exec := func(query string, args ...any) (gosql.Result, error) {
+		return conn.ExecContext(ctx, query, args...)
+	}
+	if _, err := apl.writeChangelog(exec, "state", value); err != nil {
+		return err
+	}
+	_, err := apl.writeChangelog(exec, fmt.Sprintf("state at %d", time.Now().UnixNano()), value)
+	return err
 }
 
 // WriteCheckpoint writes a checkpoint to the _ghk table.
@@ -1800,29 +1823,31 @@ func (apl *Applier) ReserveAtomicCutOverConns(ctx context.Context) (*AtomicCutOv
 		db.SetMaxIdleConns(count)
 		apl.cutOverDB = db
 	}
+	if apl.cutOverApplyDB == nil {
+		db, err := mysql.OpenDB(apl.connectionConfig.GetDBUri(apl.migrationContext.DatabaseName) + "&multiStatements=true")
+		if err != nil {
+			return nil, fmt.Errorf("failed to open cut-over apply connection pool: %w", err)
+		}
+		db.SetMaxOpenConns(1)
+		db.SetMaxIdleConns(1)
+		apl.cutOverApplyDB = db
+	}
 	ctx, cancel := context.WithTimeout(ctx, reserveAtomicCutOverConnsTimeout)
 	defer cancel()
-	conns := make([]*gosql.Conn, 0, count)
-	restores := make([]func(context.Context), 0, count)
-	release := func() {
-		for _, restore := range restores {
-			restore(ctx)
-		}
-		for _, conn := range conns {
-			_ = conn.Close()
-		}
-	}
+	conns := &AtomicCutOverConns{}
+	slots := []**gosql.Conn{&conns.Lock, &conns.Rename, &conns.Checks, &conns.Apply}
 	var lastErr error
-	for attempt := 0; len(conns) < count && attempt < 2*count; attempt++ {
-		conn, err := apl.cutOverDB.Conn(ctx)
+	for attempt := 0; len(slots) > 0 && attempt < 2*(count+1); attempt++ {
+		db := apl.cutOverDB
+		if slots[0] == &conns.Apply {
+			db = apl.cutOverApplyDB
+		}
+		conn, err := db.Conn(ctx)
 		if err != nil {
-			release()
+			conns.release(ctx)
 			return nil, fmt.Errorf("failed to reserve cut-over connections: %w", err)
 		}
-		// An idle connection may have been closed by the server meanwhile: find out now, before
-		// the table is locked. A dead connection is discarded, and another one opened. Each
-		// connection then waits, idle, while the others are reserved and until it is used, so
-		// its idle timeout is raised right away.
+		// Check for an expired session and protect it while the others are reserved.
 		var restore func(context.Context)
 		if lastErr = conn.PingContext(ctx); lastErr == nil {
 			restore, lastErr = keepIdleSessionAlive(ctx, conn, apl.reservedSessionIdleTimeoutSeconds())
@@ -1831,14 +1856,21 @@ func (apl *Applier) ReserveAtomicCutOverConns(ctx context.Context) (*AtomicCutOv
 			_ = conn.Close()
 			continue
 		}
-		conns = append(conns, conn)
-		restores = append(restores, restore)
+		restore, err = apl.prepareCutOverThreadPoolPriority(ctx, conn, restore)
+		if err != nil {
+			_ = conn.Close()
+			conns.release(ctx)
+			return nil, fmt.Errorf("failed to configure cut-over connection priority: %w", err)
+		}
+		*slots[0] = conn
+		slots = slots[1:]
+		conns.restores = append(conns.restores, restore)
 	}
-	if len(conns) < count {
-		release()
+	if len(slots) > 0 {
+		conns.release(ctx)
 		return nil, fmt.Errorf("failed to reserve cut-over connections: %w", lastErr)
 	}
-	return &AtomicCutOverConns{Lock: conns[0], Rename: conns[1], Checks: conns[2], restores: restores}, nil
+	return conns, nil
 }
 
 // ExpectUsedLock expects the special hint voluntary lock to exist on given session. The check
@@ -1961,7 +1993,7 @@ func (apl *Applier) RevertAtomicCutOverWaitTimeout(tx *gosql.Tx) {
 // handoff is treated as an abort. It runs on conns.Lock, and checks on conns.Checks. If it
 // had to release the lock without confirming that the RENAME was stopped, it reports
 // ErrCutOverRenameNotStopped on tableUnlocked, and returns it.
-func (apl *Applier) AtomicCutOverMagicLock(sessionIdChan chan int64, tableLocked chan<- error, okToUnlockTable <-chan *AtomicCutOverRenameHandoff, tableUnlocked chan<- error, rename *atomicCutOverRename, conns *AtomicCutOverConns) error {
+func (apl *Applier) AtomicCutOverMagicLock(sessionIdChan chan int64, tableLocked chan<- error, okToUnlockTable <-chan *AtomicCutOverRenameHandoff, tableUnlocked chan<- error, rename *atomicCutOverRename, conns *AtomicCutOverConns, prepareLock func(context.Context) error) error {
 	// However this ends, this session can no longer KILL the RENAME session afterwards.
 	defer rename.releaseSession()
 
@@ -2023,19 +2055,25 @@ func (apl *Applier) AtomicCutOverMagicLock(sessionIdChan chan int64, tableLocked
 		_ = killConn.Close()
 	}()
 
-	if err := apl.InitAtomicCutOverWaitTimeout(tx); err != nil {
-		tableLocked <- err
-		return err
+	refreshCtx, cancelRefresh := context.WithTimeout(apl.migrationContext.GetContext(), reserveAtomicCutOverConnsTimeout)
+	err = prepareLock(refreshCtx)
+	if err == nil {
+		// The KILL session has been idle while the apply worker prepared.
+		if pingErr := killConn.PingContext(refreshCtx); pingErr != nil {
+			err = fmt.Errorf("reserved cut-over KILL connection was lost before locking the table: %w", pingErr)
+		}
 	}
-	defer apl.RevertAtomicCutOverWaitTimeout(tx)
-
-	refreshCtx, cancelRefresh := context.WithTimeout(context.Background(), reserveAtomicCutOverConnsTimeout)
-	err = conns.Refresh(refreshCtx)
 	cancelRefresh()
 	if err != nil {
 		tableLocked <- err
 		return err
 	}
+
+	if err := apl.InitAtomicCutOverWaitTimeout(tx); err != nil {
+		tableLocked <- err
+		return err
+	}
+	defer apl.RevertAtomicCutOverWaitTimeout(tx)
 
 	query = fmt.Sprintf(`lock /* gh-ost */ tables %s.%s write, %s.%s write`,
 		sql.EscapeName(apl.migrationContext.DatabaseName),
@@ -2219,11 +2257,18 @@ func (apl *Applier) reserveKillConn() (conn *gosql.Conn, restore func(context.Co
 		// connection then waits, idle, until the handoff, so its idle timeout is raised to
 		// cover that wait.
 		if lastErr = conn.PingContext(ctx); lastErr == nil {
-			if restore, lastErr = keepIdleSessionAlive(ctx, conn, apl.reservedSessionIdleTimeoutSeconds()); lastErr == nil {
-				return conn, restore, nil
-			}
+			restore, lastErr = keepIdleSessionAlive(ctx, conn, apl.reservedSessionIdleTimeoutSeconds())
 		}
-		_ = conn.Close()
+		if lastErr != nil {
+			_ = conn.Close()
+			continue
+		}
+		restore, err = apl.prepareCutOverThreadPoolPriority(ctx, conn, restore)
+		if err != nil {
+			_ = conn.Close()
+			return nil, nil, fmt.Errorf("failed to configure cut-over kill connection priority: %w", err)
+		}
+		return conn, restore, nil
 	}
 	return nil, nil, fmt.Errorf("failed to reserve the cut-over kill connection: %w", lastErr)
 }
@@ -2283,13 +2328,20 @@ func (apl *Applier) killRenameSession(killConn *gosql.Conn, rename *atomicCutOve
 	}
 }
 
+// setRenameLockWaitTimeout applies the RENAME session timeout. Tests replace it to
+// simulate a stalled client socket while the lock and kill connections stay healthy.
+var setRenameLockWaitTimeout = func(ctx context.Context, tx *gosql.Tx, seconds int64) error {
+	_, err := tx.ExecContext(ctx, fmt.Sprintf(`set /* gh-ost */ session lock_wait_timeout:=%d`, seconds))
+	return err
+}
+
 // AtomicCutoverRename issues the atomic RENAME, which is expected to block behind the
 // cut-over lock, on conn, and reports on rename. It holds on to conn, and with it the RENAME
 // session, until the lock session is done with it (see atomicCutOverRename.releaseSession),
 // and discards conn if a KILL may still arrive (see atomicCutOverRename.discardSession): a
 // KILL meant for the RENAME must never reach a session that was handed to other work. The
 // caller releases conn.
-func (apl *Applier) AtomicCutoverRename(sessionIdChan chan int64, tablesRenamed chan<- error, rename *atomicCutOverRename, conn *gosql.Conn) error {
+func (apl *Applier) AtomicCutoverRename(ctx context.Context, sessionIdChan chan int64, tablesRenamed chan<- error, rename *atomicCutOverRename, conn *gosql.Conn) error {
 	var tx *gosql.Tx
 	var renameIssued bool
 	var renameErr error
@@ -2301,30 +2353,29 @@ func (apl *Applier) AtomicCutoverRename(sessionIdChan chan int64, tablesRenamed 
 		if tx != nil {
 			tx.Rollback()
 		}
-		if rename.discard.Load() {
+		if ctx.Err() != nil || rename.discard.Load() {
 			// Returning driver.ErrBadConn makes database/sql close the connection, rather than
 			// give it back to the pool on release.
 			_ = conn.Raw(func(any) error { return driver.ErrBadConn })
 		}
 	}()
 	var err error
-	if tx, err = conn.BeginTx(context.Background(), nil); err != nil {
+	if tx, err = conn.BeginTx(ctx, nil); err != nil {
 		return err
 	}
 	var sessionId int64
-	if err := tx.QueryRow(`select /* gh-ost */ connection_id()`).Scan(&sessionId); err != nil {
+	if err := tx.QueryRowContext(ctx, `select /* gh-ost */ connection_id()`).Scan(&sessionId); err != nil {
 		return err
 	}
 	rename.sessionId.Store(sessionId)
 	sessionIdChan <- sessionId
 
 	apl.migrationContext.Log.Infof("Setting RENAME timeout as %d seconds", apl.migrationContext.CutOverLockTimeoutSeconds)
-	query := fmt.Sprintf(`set /* gh-ost */ session lock_wait_timeout:=%d`, apl.migrationContext.CutOverLockTimeoutSeconds)
-	if _, err := tx.Exec(query); err != nil {
+	if err := setRenameLockWaitTimeout(ctx, tx, apl.migrationContext.CutOverLockTimeoutSeconds); err != nil {
 		return err
 	}
 
-	query = fmt.Sprintf(`rename /* gh-ost */ table %s.%s to %s.%s, %s.%s to %s.%s`,
+	query := fmt.Sprintf(`rename /* gh-ost */ table %s.%s to %s.%s, %s.%s to %s.%s`,
 		sql.EscapeName(apl.migrationContext.DatabaseName),
 		sql.EscapeName(apl.migrationContext.OriginalTableName),
 		sql.EscapeName(apl.migrationContext.DatabaseName),
@@ -2336,7 +2387,7 @@ func (apl *Applier) AtomicCutoverRename(sessionIdChan chan int64, tablesRenamed 
 	)
 	apl.migrationContext.Log.Infof("Issuing and expecting this to block: %s", query)
 	renameIssued = true
-	if _, renameErr = tx.Exec(query); renameErr != nil {
+	if _, renameErr = tx.ExecContext(ctx, query); renameErr != nil {
 		tablesRenamed <- renameErr
 		return apl.migrationContext.Log.Errore(renameErr)
 	}
@@ -2386,12 +2437,12 @@ func (apl *Applier) buildDMLEventQuery(dmlEvent *binlog.BinlogDMLEvent) []*dmlBu
 	case binlog.UpdateDML:
 		{
 			if _, isModified := apl.updateModifiesUniqueKeyColumns(dmlEvent); isModified {
-				results := make([]*dmlBuildResult, 0, 2)
-				dmlEvent.DML = binlog.DeleteDML
-				results = append(results, apl.buildDMLEventQuery(dmlEvent)...)
-				dmlEvent.DML = binlog.InsertDML
-				results = append(results, apl.buildDMLEventQuery(dmlEvent)...)
-				return results
+				// Keep the original UPDATE intact so a rolled-back batch can be retried.
+				event := *dmlEvent
+				event.DML = binlog.DeleteDML
+				results := apl.buildDMLEventQuery(&event)
+				event.DML = binlog.InsertDML
+				return append(results, apl.buildDMLEventQuery(&event)...)
 			}
 			query, updateArgs, err := apl.dmlUpdateQueryBuilder.BuildQuery(dmlEvent.NewColumnValues.AbstractValues(), dmlEvent.WhereColumnValues.AbstractValues())
 			args := sqlutils.Args()
@@ -2406,7 +2457,11 @@ func (apl *Applier) buildDMLEventQuery(dmlEvent *binlog.BinlogDMLEvent) []*dmlBu
 // interleaved after each statement to detect warnings from any statement in the batch.
 // This is used when PanicOnWarnings is enabled to ensure warnings from middle statements
 // are not lost (SHOW WARNINGS only shows warnings from the last statement in a multi-statement batch).
-func (apl *Applier) executeBatchWithWarningChecking(ctx context.Context, tx *gosql.Tx, buildResults []*dmlBuildResult) (int64, error) {
+type dmlBatchQuerier interface {
+	QueryContext(context.Context, string, ...any) (*gosql.Rows, error)
+}
+
+func (apl *Applier) executeBatchWithWarningChecking(ctx context.Context, tx dmlBatchQuerier, buildResults []*dmlBuildResult) (int64, error) {
 	// Build query with interleaved SHOW WARNINGS: stmt1; SHOW WARNINGS; stmt2; SHOW WARNINGS; ...
 	var queryBuilder strings.Builder
 	args := make([]interface{}, 0)
@@ -2505,37 +2560,36 @@ func (apl *Applier) executeBatchWithWarningChecking(ctx context.Context, tx *gos
 
 // ApplyDMLEventQueries applies multiple DML queries onto the _ghost_ table
 func (apl *Applier) ApplyDMLEventQueries(dmlEvents [](*binlog.BinlogDMLEvent)) error {
-	var totalDelta int64
 	ctx := context.Background()
+	conn, err := apl.db.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	return apl.applyDMLEventQueries(ctx, conn, dmlEvents, false)
+}
 
+func (apl *Applier) applyDMLEventQueries(ctx context.Context, conn *gosql.Conn, dmlEvents []*binlog.BinlogDMLEvent, cutOver bool) error {
+	var totalDelta int64
 	err := func() error {
-		conn, err := apl.db.Conn(ctx)
-		if err != nil {
-			return err
-		}
-		defer conn.Close()
-
 		sessionQuery := "SET /* gh-ost */ SESSION time_zone = '+00:00'"
 		sessionQuery = fmt.Sprintf("%s, %s", sessionQuery, apl.generateSqlModeQuery())
 		if _, err := conn.ExecContext(ctx, sessionQuery); err != nil {
 			return err
 		}
 
-		tx, err := conn.BeginTx(ctx, nil)
+		batch, commit, rollback, err := beginDMLBatch(ctx, conn, cutOver)
 		if err != nil {
 			return err
 		}
-		rollback := func(err error) error {
-			tx.Rollback()
-			return err
-		}
+		defer rollback()
 
 		buildResults := make([]*dmlBuildResult, 0, len(dmlEvents))
 		nArgs := 0
 		for _, dmlEvent := range dmlEvents {
 			for _, buildResult := range apl.buildDMLEventQuery(dmlEvent) {
 				if buildResult.err != nil {
-					return rollback(buildResult.err)
+					return buildResult.err
 				}
 				nArgs += len(buildResult.args)
 				buildResults = append(buildResults, buildResult)
@@ -2547,10 +2601,10 @@ func (apl *Applier) ApplyDMLEventQueries(dmlEvents [](*binlog.BinlogDMLEvent)) e
 		// multi-statement query, so we interleave SHOW WARNINGS after each DML statement.
 		if apl.migrationContext.PanicOnWarnings {
 			queryStartTime := time.Now()
-			totalDelta, err = apl.executeBatchWithWarningChecking(ctx, tx, buildResults)
+			totalDelta, err = apl.executeBatchWithWarningChecking(ctx, batch, buildResults)
 			metrics.RecordQueryDuration(apl.migrationContext.Metrics, "target", "binlog_apply", time.Since(queryStartTime), err)
 			if err != nil {
-				return rollback(err)
+				return err
 			}
 		} else {
 			// Fast path: batch together DML queries into multi-statements to minimize network trips.
@@ -2591,14 +2645,11 @@ func (apl *Applier) ApplyDMLEventQueries(dmlEvents [](*binlog.BinlogDMLEvent)) e
 
 			metrics.RecordQueryDuration(apl.migrationContext.Metrics, "target", "binlog_apply", time.Since(queryStartTime), execErr)
 			if execErr != nil {
-				return rollback(execErr)
+				return execErr
 			}
 		}
 
-		if err := tx.Commit(); err != nil {
-			return err
-		}
-		return nil
+		return commit()
 	}()
 
 	if err != nil {
@@ -2623,6 +2674,9 @@ func (apl *Applier) Teardown() {
 	}
 	if apl.cutOverDB != nil {
 		apl.cutOverDB.Close()
+	}
+	if apl.cutOverApplyDB != nil {
+		apl.cutOverApplyDB.Close()
 	}
 	atomic.StoreInt64(&apl.finishedMigrating, 1)
 }

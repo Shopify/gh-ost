@@ -827,7 +827,7 @@ func (suite *ApplierTestSuite) lockForCutOver(lockTimeoutSeconds int64, configur
 	tableLocked := make(chan error, 2)
 	go func() {
 		defer close(h.lockSessionExited)
-		_ = applier.AtomicCutOverMagicLock(lockSessionIdChan, tableLocked, h.okToUnlockTable, h.tableUnlocked, h.rename, h.conns)
+		_ = applier.AtomicCutOverMagicLock(lockSessionIdChan, tableLocked, h.okToUnlockTable, h.tableUnlocked, h.rename, h.conns, h.conns.Refresh)
 	}()
 	suite.Require().NoError(<-tableLocked)
 	h.lockSessionId = <-lockSessionIdChan
@@ -838,7 +838,7 @@ func (suite *ApplierTestSuite) lockForCutOver(lockTimeoutSeconds int64, configur
 func (h *atomicCutOverTestHarness) startRename() {
 	renameSessionIdChan := make(chan int64, 2)
 	go func() {
-		_ = h.applier.AtomicCutoverRename(renameSessionIdChan, h.tablesRenamed, h.rename, h.conns.Rename)
+		_ = h.applier.AtomicCutoverRename(context.Background(), renameSessionIdChan, h.tablesRenamed, h.rename, h.conns.Rename)
 	}()
 	h.renameSessionId = <-renameSessionIdChan
 	h.suite.Require().Eventually(func() bool {
@@ -1559,7 +1559,7 @@ func (suite *ApplierTestSuite) TestReserveAtomicCutOverConns() {
 
 	sessionIds := func(conns *AtomicCutOverConns) []int64 {
 		var ids []int64
-		for _, conn := range []*gosql.Conn{conns.Lock, conns.Rename, conns.Checks} {
+		for _, conn := range []*gosql.Conn{conns.Lock, conns.Rename, conns.Checks, conns.Apply} {
 			var id int64
 			suite.Require().NoError(conn.QueryRowContext(ctx, "SELECT CONNECTION_ID()").Scan(&id))
 			ids = append(ids, id)
@@ -1571,7 +1571,7 @@ func (suite *ApplierTestSuite) TestReserveAtomicCutOverConns() {
 	first, err := h.applier.ReserveAtomicCutOverConns(ctx)
 	suite.Require().NoError(err)
 	firstIds := sessionIds(first)
-	suite.Require().Len(slices.Compact(slices.Sorted(slices.Values(firstIds))), 3)
+	suite.Require().Len(slices.Compact(slices.Sorted(slices.Values(firstIds))), 4)
 	first.Release()
 
 	// The server drops the idle connections.
@@ -1631,28 +1631,47 @@ func (suite *ApplierTestSuite) TestReserveAtomicCutOverConnsProtectsEverySession
 	conns, err := applier.ReserveAtomicCutOverConns(ctx)
 	suite.Require().NoError(err)
 	defer conns.Release()
-	for name, conn := range map[string]*gosql.Conn{"lock": conns.Lock, "rename": conns.Rename, "checks": conns.Checks} {
+	for name, conn := range map[string]*gosql.Conn{"lock": conns.Lock, "rename": conns.Rename, "checks": conns.Checks, "apply": conns.Apply} {
 		var waitTimeout int64
 		suite.Require().NoError(conn.QueryRowContext(ctx, "SELECT @@SESSION.wait_timeout").Scan(&waitTimeout), name)
 		suite.Require().Equal(applier.reservedSessionIdleTimeoutSeconds(), waitTimeout, name)
 	}
 }
 
-// The reserved RENAME and check sessions are checked right before the table is locked: one
-// lost while the lock session prepared fails the attempt before source writes are blocked,
-// rather than when the RENAME or the checks first use it.
 func (suite *ApplierTestSuite) TestAtomicCutOverChecksReservedSessionsBeforeLocking() {
+	suite.testAtomicCutOverRejectsLostSession(false)
+}
+
+func (suite *ApplierTestSuite) TestAtomicCutOverRejectsExpiredApplySessionBeforeLocking() {
+	suite.testAtomicCutOverRejectsLostSession(true)
+}
+
+// A session lost during lock preparation must fail the attempt before writes are blocked.
+func (suite *ApplierTestSuite) testAtomicCutOverRejectsLostSession(expireApply bool) {
 	ctx := context.Background()
 	applier := suite.newCutOverTestApplier()
 	conns, err := applier.ReserveAtomicCutOverConns(ctx)
 	suite.Require().NoError(err)
 	defer conns.Release()
 
-	// The server drops the reserved check session.
-	var checksSessionId int64
-	suite.Require().NoError(conns.Checks.QueryRowContext(ctx, "SELECT CONNECTION_ID()").Scan(&checksSessionId))
-	_, err = suite.db.ExecContext(ctx, fmt.Sprintf("KILL %d", checksSessionId))
-	suite.Require().NoError(err)
+	conn := conns.Checks
+	if expireApply {
+		conn = conns.Apply
+	}
+	var sessionID int64
+	suite.Require().NoError(conn.QueryRowContext(ctx, "SELECT CONNECTION_ID()").Scan(&sessionID))
+	if expireApply {
+		_, err = conn.ExecContext(ctx, "SET SESSION wait_timeout = 1")
+		suite.Require().NoError(err)
+		suite.Require().Eventually(func() bool {
+			var sessions int
+			err := suite.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM performance_schema.threads WHERE PROCESSLIST_ID = ?", sessionID).Scan(&sessions)
+			return err == nil && sessions == 0
+		}, 5*time.Second, 50*time.Millisecond, "the server did not expire the idle apply session")
+	} else {
+		_, err = suite.db.ExecContext(ctx, fmt.Sprintf("KILL %d", sessionID))
+		suite.Require().NoError(err)
+	}
 
 	okToUnlockTable := make(chan *AtomicCutOverRenameHandoff, 4)
 	tableLocked := make(chan error, 2)
@@ -1660,7 +1679,7 @@ func (suite *ApplierTestSuite) TestAtomicCutOverChecksReservedSessionsBeforeLock
 	lockSessionExited := make(chan struct{})
 	go func() {
 		defer close(lockSessionExited)
-		_ = applier.AtomicCutOverMagicLock(make(chan int64, 2), tableLocked, okToUnlockTable, tableUnlocked, newAtomicCutOverRename(), conns)
+		_ = applier.AtomicCutOverMagicLock(make(chan int64, 2), tableLocked, okToUnlockTable, tableUnlocked, newAtomicCutOverRename(), conns, conns.Refresh)
 	}()
 	lockErr := <-tableLocked
 	okToUnlockTable <- &AtomicCutOverRenameHandoff{Abort: true}
@@ -1672,6 +1691,43 @@ func (suite *ApplierTestSuite) TestAtomicCutOverChecksReservedSessionsBeforeLock
 	defer cancel()
 	_, err = suite.db.ExecContext(writeCtx, fmt.Sprintf("INSERT INTO %s (id) VALUES (1)", getTestTableName()))
 	suite.Require().NoError(err)
+}
+
+// The apply-worker handoff can outlast the idle lifetime of the reserved KILL
+// session. Drop that session during preparation to make the failure deterministic.
+func (suite *ApplierTestSuite) TestAtomicCutOverRejectsLostKillSessionBeforeLocking() {
+	ctx := context.Background()
+	applier := suite.newCutOverTestApplier()
+	conns, err := applier.ReserveAtomicCutOverConns(ctx)
+	suite.Require().NoError(err)
+	defer conns.Release()
+
+	// The dedicated KILL pool has one slot. Seed it so we know which session
+	// the lock goroutine reserves before calling prepareLock.
+	killConn, err := applier.killDB.Conn(ctx)
+	suite.Require().NoError(err)
+	var killID int64
+	suite.Require().NoError(killConn.QueryRowContext(ctx, "SELECT CONNECTION_ID()").Scan(&killID))
+	suite.Require().NoError(killConn.Close())
+	prepareLock := func(ctx context.Context) error {
+		if _, err := suite.db.ExecContext(ctx, fmt.Sprintf("KILL %d", killID)); err != nil {
+			return err
+		}
+		return conns.Refresh(ctx)
+	}
+
+	tableLocked := make(chan error, 2)
+	okToUnlockTable := make(chan *AtomicCutOverRenameHandoff, 4)
+	exited := make(chan struct{})
+	go func() {
+		defer close(exited)
+		_ = applier.AtomicCutOverMagicLock(make(chan int64, 2), tableLocked, okToUnlockTable,
+			make(chan error, 2), newAtomicCutOverRename(), conns, prepareLock)
+	}()
+	lockErr := <-tableLocked
+	okToUnlockTable <- &AtomicCutOverRenameHandoff{Abort: true}
+	<-exited
+	suite.Require().ErrorContains(lockErr, "reserved cut-over KILL connection was lost before locking the table")
 }
 
 // keepIdleSessionAlive raises a session's idle timeout when it is shorter than needed, and

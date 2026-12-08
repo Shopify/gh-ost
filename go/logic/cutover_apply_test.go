@@ -1,0 +1,244 @@
+package logic
+
+import (
+	"context"
+	gosql "database/sql"
+	"fmt"
+	"io"
+	"sync"
+	"time"
+
+	"github.com/github/gh-ost/go/base"
+)
+
+// Stop the first lock attempt after the apply worker has acknowledged the handoff.
+type cutOverDrainTestLogger struct {
+	base.Logger
+	beforeLock chan struct{}
+	proceed    chan struct{}
+	locked     chan struct{}
+	onUnlock   func()
+	beforeOnce sync.Once
+	lockedOnce sync.Once
+}
+
+func (l *cutOverDrainTestLogger) Infof(format string, args ...interface{}) {
+	l.Logger.Infof(format, args...)
+	if format == "Locking %s.%s, %s.%s" {
+		l.beforeOnce.Do(func() {
+			close(l.beforeLock)
+			<-l.proceed
+		})
+	}
+	if format == "Tables locked" {
+		l.lockedOnce.Do(func() { close(l.locked) })
+	}
+	if format == "Tables unlocked" && l.onUnlock != nil {
+		l.onUnlock()
+	}
+}
+
+func (suite *MigratorTestSuite) TestCutOverUnlocksWhenMarkerWriteStalls() {
+	suite.testCutOverDrain("marker")
+}
+
+func (suite *MigratorTestSuite) TestCutOverUnlocksWhenApplyBatchStalls() {
+	suite.testCutOverDrain("batch")
+}
+
+func (suite *MigratorTestSuite) TestCutOverRetryRemovesOldMigrationKey() {
+	suite.testCutOverDrain("key-change")
+}
+
+func (suite *MigratorTestSuite) TestCutOverRetriesAfterApplyDisconnectsBeforeCommit() {
+	suite.testCutOverDrain("disconnect")
+}
+
+func (suite *MigratorTestSuite) TestCutOverStopsOnUnknownApplyCommit() {
+	suite.testCutOverDrain("commit")
+}
+
+func (suite *MigratorTestSuite) testCutOverDrain(fault string) {
+	blockApply := fault != "marker"
+	updatedID := 1
+	if fault == "key-change" {
+		updatedID = 3
+	}
+	commitCount := make(chan struct{}, 4)
+	if fault == "commit" {
+		original := execCutOverCommit
+		defer func() { execCutOverCommit = original }()
+		execCutOverCommit = func(ctx context.Context, conn *gosql.Conn) error {
+			if err := original(ctx, conn); err != nil {
+				return err
+			}
+			commitCount <- struct{}{}
+			return io.ErrUnexpectedEOF
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
+	defer cancel()
+	_, err := suite.db.ExecContext(ctx, "CREATE TABLE "+getTestTableName()+" (id INT PRIMARY KEY, value INT)")
+	suite.Require().NoError(err)
+	_, err = suite.db.ExecContext(ctx, "INSERT INTO "+getTestTableName()+" VALUES (1, 0), (2, 0)")
+	suite.Require().NoError(err)
+
+	config, err := getTestConnectionConfig(ctx, suite.mysqlContainer)
+	suite.Require().NoError(err)
+	migration := newTestMigrationContext()
+	migration.ApplierConnectionConfig = config
+	migration.InspectorConnectionConfig = config
+	migration.SetConnectionConfig("innodb")
+	migration.AllowSetupMetadataLockInstruments = true
+	migration.AlterStatementOptions = "ADD COLUMN foobar INT"
+	migration.CutOverLockTimeoutSeconds = 1
+	if fault == "disconnect" {
+		// Retrying a dead reservation would exhaust these retries before the
+		// 3-second drain deadline gives cut-over a chance to release it.
+		migration.SetDefaultNumRetries(2)
+		migration.CutOverLockTimeoutSeconds = 3
+	}
+	migration.PanicOnWarnings = fault == "commit" // Exercise both batch execution paths.
+	logger := &cutOverDrainTestLogger{Logger: migration.Log, beforeLock: make(chan struct{}), proceed: make(chan struct{}), locked: make(chan struct{})}
+	migration.Log = logger
+	migrator := NewMigrator(migration, "test")
+	applyActiveOnUnlock := make(chan bool, 1)
+	if fault == "batch" || fault == "disconnect" || fault == "key-change" {
+		var captureUnlock sync.Once
+		logger.onUnlock = func() {
+			captureUnlock.Do(func() {
+				apply := migrator.cutOverApply.Load()
+				applyActiveOnUnlock <- apply != nil && apply.ctx.Err() == nil
+			})
+		}
+	}
+	result := make(chan error, 1)
+	go func() { result <- migrator.Migrate() }()
+	var releaseLockGate sync.Once
+	resumeLock := func() { releaseLockGate.Do(func() { close(logger.proceed) }) }
+	defer func() {
+		resumeLock()
+		migration.CancelContext()
+		select {
+		case <-result:
+		case <-ctx.Done():
+		}
+	}()
+
+	select {
+	case <-logger.beforeLock:
+	case <-ctx.Done():
+		suite.FailNow("cut-over never reached the lock")
+	}
+
+	blocker, err := suite.db.BeginTx(ctx, nil)
+	suite.Require().NoError(err)
+	defer blocker.Rollback()
+	table := migration.GetChangelogTableName()
+	blockedID := 2 // The changelog's fixed state row.
+	if blockApply {
+		table = migration.GetGhostTableName()
+		blockedID = 1
+	}
+	var id int
+	suite.Require().NoError(blocker.QueryRowContext(ctx,
+		fmt.Sprintf("SELECT id FROM `%s`.`%s` WHERE id = ? FOR UPDATE", migration.DatabaseName, table), blockedID).Scan(&id))
+
+	var applySession int64
+	if blockApply {
+		apply := migrator.cutOverApply.Load()
+		suite.Require().NotNil(apply, "the apply worker must acknowledge handoff before locking")
+		suite.Require().NoError(apply.conn.QueryRowContext(ctx, "SELECT CONNECTION_ID()").Scan(&applySession))
+		_, err := suite.db.ExecContext(ctx, "UPDATE "+getTestTableName()+" SET id = ?, value = 7 WHERE id = 1", updatedID)
+		suite.Require().NoError(err)
+		suite.waitForCutOverRowLock(ctx, table, applySession)
+	}
+	resumeLock()
+	select {
+	case <-logger.locked:
+	case <-ctx.Done():
+		suite.FailNow("cut-over did not lock the original table")
+	}
+	if !blockApply {
+		suite.waitForCutOverRowLock(ctx, table, 0)
+	}
+	if fault == "disconnect" {
+		_, err := suite.db.ExecContext(ctx, fmt.Sprintf("KILL %d", applySession))
+		suite.Require().NoError(err)
+	}
+	if fault == "commit" {
+		// The stalled statement can now finish. Its COMMIT reaches MySQL, but
+		// the injected client error must stop the attempt without replay.
+		suite.Require().NoError(blocker.Rollback())
+		select {
+		case err := <-result:
+			result <- err
+			suite.Require().ErrorIs(err, errCutOverApplyCommitUnknown)
+		case <-ctx.Done():
+			suite.FailNow("migration did not stop after losing the COMMIT response")
+		}
+		suite.Require().Len(commitCount, 1)
+		var applied, sourceColumns int
+		suite.Require().NoError(suite.db.QueryRowContext(ctx, "SELECT value FROM "+getTestGhostTableName()+" WHERE id = 1").Scan(&applied))
+		suite.Require().Equal(7, applied)
+		suite.Require().NoError(suite.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM information_schema.columns
+			WHERE table_schema = ? AND table_name = ? AND column_name = 'foobar'`, migration.DatabaseName, migration.OriginalTableName).Scan(&sourceColumns))
+		suite.Require().Zero(sourceColumns)
+		return
+	}
+
+	// The original table must become writable while the blocker is still held.
+	// If cut-over waits for the marker SQL or apply batch first, this times out.
+	writeCtx, cancelWrite := context.WithTimeout(ctx, 2500*time.Millisecond)
+	defer cancelWrite()
+	_, err = suite.db.ExecContext(writeCtx, "UPDATE "+getTestTableName()+" SET value = 11 WHERE id = 2")
+	suite.Require().NoError(err, "the original table stayed locked while cut-over SQL was blocked")
+	if blockApply {
+		select {
+		case stillActive := <-applyActiveOnUnlock:
+			suite.Require().True(stillActive, "the apply connection was canceled before unlock")
+		case <-ctx.Done():
+			suite.FailNow("the lock session did not report unlock")
+		}
+		suite.Require().Eventually(func() bool {
+			return migrator.cutOverApply.Load() == nil
+		}, 2*time.Second, 10*time.Millisecond, "the stalled batch did not give back the reserved connection")
+	}
+	suite.Require().NoError(blocker.Rollback())
+
+	select {
+	case err := <-result:
+		result <- err
+		suite.Require().NoError(err)
+	case <-ctx.Done():
+		suite.FailNow("the migration did not retry after releasing the blocker")
+	}
+	var value int
+	suite.Require().NoError(suite.db.QueryRow("SELECT value FROM " + getTestTableName() + " WHERE id = 2").Scan(&value))
+	suite.Require().Equal(11, value)
+	if blockApply {
+		suite.Require().NoError(suite.db.QueryRowContext(ctx, "SELECT value FROM "+getTestTableName()+" WHERE id = ?", updatedID).Scan(&value))
+		suite.Require().Equal(7, value)
+	}
+	if updatedID != 1 {
+		var oldRows int
+		suite.Require().NoError(suite.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM "+getTestTableName()+" WHERE id = 1").Scan(&oldRows))
+		suite.Require().Zero(oldRows, "the successful retry must delete the old key as well as insert the new one")
+	}
+}
+
+func (suite *MigratorTestSuite) waitForCutOverRowLock(ctx context.Context, table string, sessionID int64) {
+	suite.Require().Eventually(func() bool {
+		var waiting int
+		err := suite.db.QueryRowContext(ctx, `
+			SELECT COUNT(*) FROM performance_schema.data_lock_waits AS waits
+			JOIN performance_schema.data_locks AS locks
+			  ON locks.ENGINE_LOCK_ID = waits.REQUESTING_ENGINE_LOCK_ID
+			 AND locks.ENGINE = waits.ENGINE
+			JOIN performance_schema.threads AS threads ON threads.THREAD_ID = locks.THREAD_ID
+			WHERE locks.OBJECT_SCHEMA = ? AND locks.OBJECT_NAME = ?
+			  AND (? = 0 OR threads.PROCESSLIST_ID = ?)`,
+			testMysqlDatabase, table, sessionID, sessionID).Scan(&waiting)
+		return err == nil && waiting > 0
+	}, 4*time.Second, 10*time.Millisecond, "no foreground query waited on the test row lock for %s", table)
+}
