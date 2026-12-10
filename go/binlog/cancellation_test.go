@@ -19,6 +19,8 @@ func assertTransactionMarkerSendCanceled(t *testing.T, wrapEvents func([]*replic
 	t.Helper()
 	reader := transactionTestReader(false)
 	defer reader.migrationContext.CancelContext()
+	emit := newTransactionMetricsSpy()
+	reader.migrationContext.Metrics = emit
 	previous := mysql.NewFileBinlogCoordinates("mysql-bin.000001", 4)
 	reader.LastTrxCoords = previous.Clone()
 	row := &replication.BinlogEvent{
@@ -63,6 +65,9 @@ func assertTransactionMarkerSendCanceled(t *testing.T, wrapEvents func([]*replic
 	case <-time.After(time.Second):
 		t.Fatal("completion marker send ignored cancellation")
 	}
+	require.Empty(t, emit.histograms["transaction_num_row_events"])
+	require.Empty(t, emit.histograms["transaction_num_rows"])
+	require.Equal(t, int64(1), reader.transactionRowEventTotal)
 	require.True(t, reader.transactionHasRows, "failed marker delivery must retain pending state")
 	require.True(t, previous.Equals(reader.LastTrxCoords), "failed delivery must not advance reconnect coordinates")
 }
