@@ -66,6 +66,10 @@ func (suite *MigratorTestSuite) TestCutOverRetriesAfterCommitAcknowledgedDuringG
 	suite.testCutOverDrain("commit-delayed")
 }
 
+func (suite *MigratorTestSuite) TestCutOverRetriesAfterLockTimeoutWithCommitInFlight() {
+	suite.testCutOverDrain("lock-timeout")
+}
+
 func (suite *MigratorTestSuite) TestCutOverStopsAfterCommitGraceExpires() {
 	suite.testCutOverDrain("commit-expired")
 }
@@ -75,16 +79,17 @@ func (suite *MigratorTestSuite) TestCutOverCommitGraceExpiresWhileLockCleanupSta
 }
 
 func (suite *MigratorTestSuite) testCutOverDrain(fault string) {
+	lockTimeout := fault == "lock-timeout"
 	stallCleanup := fault == "commit-cleanup-stalled"
 	expireCommit := fault == "commit-expired" || stallCleanup
 	delayedCommit := fault == "commit-delayed" || expireCommit
-	commitFault := fault == "commit" || delayedCommit
+	commitFault := fault == "commit" || delayedCommit || lockTimeout
 	blockApply := fault != "marker"
 	updatedID := 1
 	if fault == "key-change" {
 		updatedID = 3
 	}
-	commitCount := make(chan struct{}, 4)
+	commits := make(chan context.Context, 4)
 	commitAck := make(chan struct{})
 	commitCanceled := make(chan struct{}, 1)
 	if commitFault {
@@ -94,8 +99,8 @@ func (suite *MigratorTestSuite) testCutOverDrain(fault string) {
 			if err := original(ctx, conn); err != nil {
 				return err
 			}
-			commitCount <- struct{}{}
-			if delayedCommit {
+			commits <- ctx
+			if delayedCommit || lockTimeout {
 				select {
 				case <-commitAck:
 					return nil
@@ -147,11 +152,11 @@ func (suite *MigratorTestSuite) testCutOverDrain(fault string) {
 	cleanupProceed := make(chan struct{})
 	var releaseCleanupGate sync.Once
 	resumeCleanup := func() { releaseCleanupGate.Do(func() { close(cleanupProceed) }) }
-	if stallCleanup {
-		logger.onLockCleanup = func() {
+	if stallCleanup || lockTimeout {
+		logger.onLockCleanup = sync.OnceFunc(func() {
 			close(cleanupStarted)
 			<-cleanupProceed
-		}
+		})
 	}
 	result := make(chan error, 1)
 	go func() { result <- migrator.Migrate() }()
@@ -187,19 +192,55 @@ func (suite *MigratorTestSuite) testCutOverDrain(fault string) {
 		fmt.Sprintf("SELECT id FROM `%s`.`%s` WHERE id = ? FOR UPDATE", migration.DatabaseName, table), blockedID).Scan(&id))
 
 	var applySession int64
+	var apply *cutOverApply
 	if blockApply {
-		apply := migrator.cutOverApply.Load()
+		apply = migrator.cutOverApply.Load()
 		suite.Require().NotNil(apply, "the apply worker must acknowledge handoff before locking")
 		suite.Require().NoError(apply.conn.QueryRowContext(ctx, "SELECT CONNECTION_ID()").Scan(&applySession))
 		_, err := suite.db.ExecContext(ctx, "UPDATE "+getTestTableName()+" SET id = ?, value = 7 WHERE id = 1", updatedID)
 		suite.Require().NoError(err)
 		suite.waitForCutOverRowLock(ctx, table, applySession)
 	}
-	resumeLock()
-	select {
-	case <-logger.locked:
-	case <-ctx.Done():
-		suite.FailNow("cut-over did not lock the original table")
+	if lockTimeout {
+		// Hold a source metadata lock while the reserved worker awaits COMMIT.
+		reader, err := suite.db.BeginTx(ctx, nil)
+		suite.Require().NoError(err)
+		defer reader.Rollback()
+		suite.Require().NoError(reader.QueryRowContext(ctx, "SELECT id FROM "+getTestTableName()+" WHERE id = 1").Scan(&id))
+		suite.Require().NoError(blocker.Rollback())
+		var commitCtx context.Context
+		select {
+		case commitCtx = <-commits:
+		case <-ctx.Done():
+			suite.FailNow("the reserved batch did not commit before LOCK TABLES")
+		}
+		resumeLock()
+		select {
+		case <-cleanupStarted:
+		case <-logger.locked:
+			suite.FailNow("LOCK TABLES succeeded while the reader held a metadata lock")
+		case <-ctx.Done():
+			suite.FailNow("the lock attempt did not time out")
+		}
+		select {
+		case <-apply.ctx.Done():
+		case <-time.After(time.Second):
+			suite.FailNow("the lock failure did not stop apply before lock-session cleanup finished")
+		}
+		apply.commitMu.Lock()
+		commitErr := commitCtx.Err()
+		apply.commitMu.Unlock()
+		suite.Require().NoError(commitErr, "the lock failure canceled an in-flight COMMIT immediately")
+		close(commitAck)
+		suite.Require().NoError(reader.Rollback())
+		resumeCleanup()
+	} else {
+		resumeLock()
+		select {
+		case <-logger.locked:
+		case <-ctx.Done():
+			suite.FailNow("cut-over did not lock the original table")
+		}
 	}
 	if !blockApply {
 		suite.waitForCutOverRowLock(ctx, table, 0)
@@ -214,13 +255,13 @@ func (suite *MigratorTestSuite) testCutOverDrain(fault string) {
 			WHERE table_schema = ? AND table_name = ? AND column_name = 'foobar'`, migration.DatabaseName, migration.OriginalTableName).Scan(&sourceColumns))
 		suite.Require().Zero(sourceColumns)
 	}
-	if commitFault {
+	if commitFault && !lockTimeout {
 		// Let COMMIT reach MySQL while the source table is locked.
 		suite.Require().NoError(blocker.Rollback())
 	}
 	if delayedCommit {
 		select {
-		case <-commitCount:
+		case <-commits:
 		case <-ctx.Done():
 			suite.FailNow("the reserved batch did not commit")
 		}
@@ -233,7 +274,7 @@ func (suite *MigratorTestSuite) testCutOverDrain(fault string) {
 		case <-ctx.Done():
 			suite.FailNow("migration did not stop after losing the COMMIT response")
 		}
-		suite.Require().Len(commitCount, 1)
+		suite.Require().Len(commits, 1)
 		var applied int
 		suite.Require().NoError(suite.db.QueryRowContext(ctx, "SELECT value FROM "+getTestGhostTableName()+" WHERE id = 1").Scan(&applied))
 		suite.Require().Equal(7, applied)
@@ -271,12 +312,12 @@ func (suite *MigratorTestSuite) testCutOverDrain(fault string) {
 			case <-ctx.Done():
 				suite.FailNow("migration did not abort when COMMIT grace expired")
 			}
-			suite.Require().Empty(commitCount)
+			suite.Require().Empty(commits)
 			assertSourceSchemaUnchanged()
 			return
 		}
 		close(commitAck)
-	} else if blockApply {
+	} else if blockApply && !lockTimeout {
 		select {
 		case stillActive := <-applyActiveOnUnlock:
 			suite.Require().True(stillActive, "the apply connection was canceled before unlock")

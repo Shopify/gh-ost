@@ -70,8 +70,8 @@ func (mgtr *Migrator) startCutOverApply(ctx context.Context, apply *cutOverApply
 	}
 }
 
-// stop prevents new work on the reserved session. A confirmed unlock gives
-// an in-flight COMMIT a grace period independent of lock-session cleanup.
+// stop prevents new work on the reserved session. A failed lock attempt or a
+// confirmed unlock gives an in-flight COMMIT time to finish during cleanup.
 func (apply *cutOverApply) stop(grace time.Duration) {
 	apply.commitMu.Lock()
 	defer apply.commitMu.Unlock()
@@ -89,8 +89,8 @@ func (apply *cutOverApply) stop(grace time.Duration) {
 }
 
 func (mgtr *Migrator) stopCutOverApply(apply *cutOverApply) error {
-	// The lock session has exited. If it never acknowledged UNLOCK, cancel
-	// now. Otherwise its callback already started stopping the worker.
+	// Stop any remaining work after the lock session exits. If a lock failure
+	// or confirmed unlock already started a grace period, let it run.
 	apply.stop(0)
 	apply.mu.Lock()
 	defer apply.mu.Unlock()

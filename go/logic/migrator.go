@@ -1226,6 +1226,9 @@ func (mgtr *Migrator) atomicCutOver() (err error) {
 		}
 	}()
 	if err := <-tableLocked; err != nil {
+		// The lock attempt failed. Give any in-flight COMMIT its grace
+		// period while the lock session cleans up.
+		apply.stop(cutOverApplyCommitGrace)
 		metrics.RecordCutOverPhase(mgtr.migrationContext.Metrics, metrics.CutOverPhaseMagicLock, time.Since(phaseStartTime), err)
 		return mgtr.migrationContext.Log.Errore(err)
 	}
