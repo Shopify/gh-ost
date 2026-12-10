@@ -1028,13 +1028,16 @@ func (mgtr *Migrator) waitForCutOverDrain(ctx context.Context, writeMarker func(
 				if lockProcessed.state == allEventsUpToLockProcessedChallenge {
 					mgtr.migrationContext.Log.Infof("Waiting for events up to lock: got %s", lockProcessed.state)
 					found = true
-					mgtr.lastLockProcessed = lockProcessed
 				} else {
 					mgtr.migrationContext.Log.Infof("Waiting for events up to lock: skipping %s", lockProcessed.state)
 				}
 			}
 		}
 	}
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("waiting for events up to lock: %w", err)
+	}
+	mgtr.lastLockProcessed = lockProcessed
 	waitForEventsUpToLockDuration := time.Since(waitForEventsUpToLockStartTime)
 
 	mgtr.migrationContext.Log.Infof("Done waiting for events up to lock; duration=%+v", waitForEventsUpToLockDuration)
@@ -1216,12 +1219,16 @@ func (mgtr *Migrator) atomicCutOver() (err error) {
 			}
 			return nil
 		}
-		lockSessionErr = mgtr.applier.AtomicCutOverMagicLock(lockOriginalSessionIdChan, tableLocked, okToUnlockTable, tableUnlocked, rename, conns, prepareLock)
+		afterUnlock := func() { apply.stop(cutOverApplyCommitGrace) }
+		lockSessionErr = mgtr.applier.AtomicCutOverMagicLock(lockOriginalSessionIdChan, tableLocked, okToUnlockTable, tableUnlocked, rename, conns, prepareLock, afterUnlock)
 		if lockSessionErr != nil {
 			mgtr.migrationContext.Log.Errore(lockSessionErr)
 		}
 	}()
 	if err := <-tableLocked; err != nil {
+		// The lock attempt failed. Give any in-flight COMMIT its grace
+		// period while the lock session cleans up.
+		apply.stop(cutOverApplyCommitGrace)
 		metrics.RecordCutOverPhase(mgtr.migrationContext.Metrics, metrics.CutOverPhaseMagicLock, time.Since(phaseStartTime), err)
 		return mgtr.migrationContext.Log.Errore(err)
 	}
