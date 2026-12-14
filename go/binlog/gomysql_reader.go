@@ -55,7 +55,7 @@ type GoMySQLReader struct {
 	// Per-transaction counters for relevant (consumed) row events, flushed at transaction boundaries.
 	transactionRowEventTotal int64
 	transactionRowTotal      int64
-	previousLastCommitted    int64
+	transactionRowsUnknown   bool
 	transactionHasRows       bool
 }
 
@@ -132,16 +132,23 @@ func (gmr *GoMySQLReader) flushTransactionMetrics() {
 		return
 	}
 	emit := gmr.migrationContext.Metrics
-	metrics.RecordBinlogTransactionSize(emit, gmr.transactionRowEventTotal, gmr.transactionRowTotal)
+	metrics.RecordBinlogTransactionSize(emit, gmr.transactionRowEventTotal, gmr.transactionRowTotal, !gmr.transactionRowsUnknown)
+	gmr.resetTransactionMetrics()
+}
+
+func (gmr *GoMySQLReader) resetTransactionMetrics() {
 	gmr.transactionRowEventTotal = 0
 	gmr.transactionRowTotal = 0
+	gmr.transactionRowsUnknown = false
 }
 
 func (gmr *GoMySQLReader) onGTIDEvent(gtidEvent gomysql.BinlogGTIDEvent) {
-	gmr.flushTransactionMetrics()
+	// A new transaction discards incomplete/replayed metric counts. Completion
+	// is recorded at XID, independently of positioning or checkpoint state.
+	gmr.resetTransactionMetrics()
 
 	// Both flavors mark transaction boundaries, but only MySQL GTID events
-	// provide transaction length and parallel replication sequence numbers.
+	// provide transaction length.
 	event, ok := gtidEvent.(*replication.GTIDEvent)
 	if !ok {
 		return
@@ -151,10 +158,6 @@ func (gmr *GoMySQLReader) onGTIDEvent(gtidEvent gomysql.BinlogGTIDEvent) {
 	if event.TransactionLength > 0 {
 		metrics.RecordGTIDTransactionLengthBytes(emit, event.TransactionLength)
 	}
-	if event.LastCommitted != gmr.previousLastCommitted {
-		metrics.RecordUnfilteredCommitGroupSize(emit, float64(event.SequenceNumber-event.LastCommitted))
-	}
-	gmr.previousLastCommitted = event.LastCommitted
 }
 
 func (gmr *GoMySQLReader) handleRowsEvent(ev *replication.BinlogEvent, rowsEvent *replication.RowsEvent, entriesChannel chan<- *BinlogEntry) error {
@@ -166,18 +169,25 @@ func (gmr *GoMySQLReader) handleRowsEvent(ev *replication.BinlogEvent, rowsEvent
 
 	databaseName := string(rowsEvent.Table.Schema)
 	tableName := string(rowsEvent.Table.Table)
-	rowCount := int64(RowsInRowsEvent(len(rowsEvent.Rows), dml))
 	eventType := dml.EventTypeTag()
 	emit := gmr.migrationContext.Metrics
-	metrics.RecordBinlogRowsEventProcessed(emit, tableName, eventType, rowCount)
+	metrics.RecordBinlogRowsEventProcessed(emit)
 	relevant := gmr.isRelevantTable(databaseName, tableName)
 	if !relevant {
-		metrics.RecordBinlogRowsEventFiltered(emit, tableName, eventType, rowCount)
+		metrics.RecordBinlogRowsEventFiltered(emit)
 	} else {
-		metrics.RecordBinlogRowsEventConsumed(emit, tableName, eventType, rowCount)
-		metrics.RecordBinlogRowsInEvent(emit, tableName, rowCount)
+		metrics.RecordBinlogRowsEventConsumed(emit, tableName, eventType)
 		gmr.transactionRowEventTotal++
-		gmr.transactionRowTotal += rowCount
+		// Header-only filtering leaves Rows empty with an unknown row count.
+		// Only decoded payloads can contribute row counts.
+		if len(rowsEvent.Rows) > 0 {
+			rowCount := int64(RowsInRowsEvent(len(rowsEvent.Rows), dml))
+			metrics.RecordBinlogRowsConsumed(emit, tableName, eventType, rowCount)
+			metrics.RecordBinlogRowsInEvent(emit, tableName, rowCount)
+			gmr.transactionRowTotal += rowCount
+		} else {
+			gmr.transactionRowsUnknown = true
+		}
 	}
 
 	beforeChannel := time.Now()
@@ -218,16 +228,13 @@ func (gmr *GoMySQLReader) handleRowsEvent(ev *replication.BinlogEvent, rowsEvent
 		}
 		gmr.transactionHasRows = true
 	}
-	if relevant {
+	if relevant && len(rowsEvent.Rows) > 0 {
 		metrics.RecordBinlogStreamerBlockedOnOutChannel(emit, time.Since(beforeChannel))
 	}
 	return nil
 }
 
 func (gmr *GoMySQLReader) completeTransaction(event *replication.XIDEvent, entriesChannel chan<- *BinlogEntry) error {
-	if !gmr.migrationContext.UseGTIDs {
-		gmr.flushTransactionMetrics()
-	}
 	var coords mysql.BinlogCoordinates
 	if gmr.migrationContext.UseGTIDs && event.GSet != nil {
 		coords = (&mysql.GTIDBinlogCoordinates{GTIDSet: event.GSet}).Clone()
@@ -247,6 +254,7 @@ func (gmr *GoMySQLReader) completeTransaction(event *replication.XIDEvent, entri
 		}
 		gmr.transactionHasRows = false
 	}
+	gmr.flushTransactionMetrics()
 	// Reconnect only after all rows and their completion marker were delivered.
 	gmr.LastTrxCoords = coords
 	return nil
@@ -281,18 +289,18 @@ func (gmr *GoMySQLReader) StreamEvents(canStopStreaming func() bool, entriesChan
 			// implement BinlogGTIDEvent.GTIDNext() returning the GTID about to
 			// be applied. We advance currentCoordinates by merging it into the
 			// running GTID set, regardless of flavor.
-			if !gmr.migrationContext.UseGTIDs {
-				continue
-			}
 			gtidEvent, ok := ev.Event.(gomysql.BinlogGTIDEvent)
 			if !ok {
 				return fmt.Errorf("unexpected GTID event type: %T", ev.Event)
+			}
+			gmr.onGTIDEvent(gtidEvent)
+			if !gmr.migrationContext.UseGTIDs {
+				continue
 			}
 			nextGTID, err := gtidEvent.GTIDNext()
 			if err != nil {
 				return err
 			}
-			gmr.onGTIDEvent(gtidEvent)
 			gmr.currentCoordinatesMutex.Lock()
 			if gmr.LastTrxCoords != nil {
 				gmr.currentCoordinates = gmr.LastTrxCoords.Clone()

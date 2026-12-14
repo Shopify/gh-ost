@@ -138,10 +138,14 @@ func TestCompressedTransaction(t *testing.T) {
 			parser := compressionTestParser(t, nil)
 			payload := compressionTestPayload(t, parser, compressionTestTransaction("testing"), 4096)
 			reader := transactionTestReader(useGTIDs)
+			emit := newTransactionMetricsSpy()
+			reader.migrationContext.Metrics = emit
 			if useGTIDs {
 				transactionTestStream(t, reader, gtid(1))
 			}
 			entries := transactionTestStream(t, reader, payload)
+			require.Equal(t, []float64{3}, emit.histograms["transaction_num_row_events"])
+			require.Equal(t, []float64{3}, emit.histograms["transaction_num_rows"])
 			require.Len(t, entries, 4)
 			require.True(t, entries[3].TransactionComplete)
 			require.Nil(t, entries[3].DmlEvent)

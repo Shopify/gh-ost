@@ -460,9 +460,10 @@ func TestRecordSleepNilSafe(t *testing.T) {
 func TestRecordBinlogRowsEventMetrics(t *testing.T) {
 	spy := &histogramSpy{}
 
-	RecordBinlogRowsEventProcessed(spy, "orders", "insert", 3)
-	RecordBinlogRowsEventFiltered(spy, "other_table", "update", 2)
-	RecordBinlogRowsEventConsumed(spy, "orders", "delete", 1)
+	RecordBinlogRowsEventProcessed(spy)
+	RecordBinlogRowsEventFiltered(spy)
+	RecordBinlogRowsEventConsumed(spy, "orders", "delete")
+	RecordBinlogRowsConsumed(spy, "orders", "delete", 1)
 	RecordBinlogRowsInEvent(spy, "orders", 1)
 
 	wantCounts := []struct {
@@ -470,10 +471,8 @@ func TestRecordBinlogRowsEventMetrics(t *testing.T) {
 		value int64
 		tags  []string
 	}{
-		{"binlog_events", 1, []string{"type:processed", "table:orders"}},
-		{"binlog_rows", 3, []string{"type:processed", "table:orders", "binlog_event_type:insert"}},
-		{"binlog_events", 1, []string{"type:filtered", "table:other_table"}},
-		{"binlog_rows", 2, []string{"type:filtered", "table:other_table", "binlog_event_type:update"}},
+		{"binlog_events", 1, []string{"type:processed"}},
+		{"binlog_events", 1, []string{"type:filtered"}},
 		{"binlog_events", 1, []string{"type:consumed", "table:orders", "binlog_event_type:delete"}},
 		{"binlog_rows", 1, []string{"type:consumed", "table:orders", "binlog_event_type:delete"}},
 	}
@@ -496,25 +495,51 @@ func TestRecordBinlogRowsEventMetrics(t *testing.T) {
 	}
 }
 
+func TestTableTag(t *testing.T) {
+	for name, want := range map[string]string{
+		"orders":      "table:orders",
+		"_orders_ghc": "table:_orders_ghc",
+		"a,b|c":       "table:a%2Cb%7Cc",
+		"a\nb\rc":     "table:a%0Ab%0Dc",
+		"50%":         "table:50%25",
+		"a%2Cb":       "table:a%252Cb", // distinct from "a,b"
+		"key:value":   "table:key:value",
+	} {
+		if got := tableTag(name); got != want {
+			t.Fatalf("tableTag(%q) = %q, want %q", name, got, want)
+		}
+	}
+}
+
 func TestRecordBinlogRowsEventMetricsNilSafe(t *testing.T) {
-	RecordBinlogRowsEventProcessed(nil, "orders", "insert", 1)
-	RecordBinlogRowsEventFiltered(&histogramSpy{}, "", "insert", 1)
-	RecordBinlogRowsEventConsumed(&histogramSpy{}, "orders", "", 1)
-	RecordBinlogRowsInEvent(&histogramSpy{}, "", 1)
-	RecordBinlogRowsInEvent(&histogramSpy{}, "orders", -1)
+	spy := &histogramSpy{}
+	RecordBinlogRowsEventProcessed(nil)
+	RecordBinlogRowsEventFiltered(nil)
+	RecordBinlogRowsEventConsumed(nil, "orders", "insert")
+	RecordBinlogRowsEventConsumed(spy, "", "insert")
+	RecordBinlogRowsEventConsumed(spy, "orders", "")
+	RecordBinlogRowsConsumed(nil, "orders", "insert", 1)
+	RecordBinlogRowsConsumed(spy, "", "insert", 1)
+	RecordBinlogRowsConsumed(spy, "orders", "", 1)
+	RecordBinlogRowsConsumed(spy, "orders", "insert", -1)
+	RecordBinlogRowsConsumed(spy, "orders", "insert", 0)
+	RecordBinlogRowsInEvent(spy, "", 1)
+	RecordBinlogRowsInEvent(spy, "orders", -1)
+	if len(spy.countNames) != 0 || len(spy.names) != 0 {
+		t.Fatalf("unexpected counts %v or histograms %v", spy.countNames, spy.names)
+	}
 }
 
 func TestRecordBinlogTransactionMetrics(t *testing.T) {
 	spy := &histogramSpy{}
-	gaugeSpy := &gaugeSpy{}
 
-	RecordBinlogTransactionSize(spy, 3, 10)
+	RecordBinlogTransactionSize(spy, 3, 10, true)
 	RecordGTIDTransactionLengthBytes(spy, 4096)
-	RecordUnfilteredCommitGroupSize(gaugeSpy, 5)
 	RecordBinlogStreamerBlockedOnOutChannel(spy, 25*time.Millisecond)
+	RecordBinlogStreamerBlockedOnOutChannel(spy, 900*time.Microsecond)
 
-	if len(spy.names) != 4 {
-		t.Fatalf("got %d histograms, want 4: %#v", len(spy.names), spy.names)
+	if len(spy.names) != 5 {
+		t.Fatalf("got %d histograms, want 5: %#v", len(spy.names), spy.names)
 	}
 	wantHistograms := []struct {
 		name  string
@@ -524,24 +549,20 @@ func TestRecordBinlogTransactionMetrics(t *testing.T) {
 		{"transaction_num_rows", 10},
 		{"gtid_event_transaction_length_bytes", 4096},
 		{"binlog_streamer_blocked_on_out_channel_ms", 25},
+		{"binlog_streamer_blocked_on_out_channel_ms", 0.9},
 	}
 	for i, want := range wantHistograms {
 		if spy.names[i] != want.name || spy.values[i] != want.value {
 			t.Fatalf("[%d] got %s=%v, want %s=%v", i, spy.names[i], spy.values[i], want.name, want.value)
 		}
 	}
-	if len(gaugeSpy.names) != 1 || gaugeSpy.names[0] != "unfiltered_commit_group_size" || gaugeSpy.values[0] != 5 {
-		t.Fatalf("got gauge %#v values %#v", gaugeSpy.names, gaugeSpy.values)
-	}
 }
 
 func TestRecordBinlogTransactionMetricsNilSafe(t *testing.T) {
-	RecordBinlogTransactionSize(nil, 1, 1)
-	RecordBinlogTransactionSize(&histogramSpy{}, 0, 1)
+	RecordBinlogTransactionSize(nil, 1, 1, true)
+	RecordBinlogTransactionSize(&histogramSpy{}, 0, 1, true)
 	RecordGTIDTransactionLengthBytes(nil, 100)
 	RecordGTIDTransactionLengthBytes(&histogramSpy{}, 0)
-	RecordUnfilteredCommitGroupSize(nil, 1)
-	RecordUnfilteredCommitGroupSize(&gaugeSpy{}, -1)
 	RecordBinlogStreamerBlockedOnOutChannel(nil, time.Second)
 	RecordBinlogStreamerBlockedOnOutChannel(&histogramSpy{}, -time.Second)
 }
