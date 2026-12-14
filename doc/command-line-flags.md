@@ -485,7 +485,7 @@ A flag file that pauses operation while it exists. Prefer a file name specific t
 
 ### throttle-query
 
-A custom query issued every second to decide whether the migration should throttle. The query runs on the migrated server and should return `0` for no throttle and a value greater than `0` to throttle. Keep this query lightweight.
+A custom query issued every second to decide whether the migration should throttle. The query runs on the migrated server and should return `0` for no throttle and a value greater than `0` to throttle. If the query fails or does not return a non-NULL integer (including no rows or `NULL`), `gh-ost` throttles. Keep this query lightweight.
 
 ### throttle-control-replicas
 
