@@ -6,6 +6,11 @@
 package logic
 
 import (
+	"context"
+	gosql "database/sql"
+	"database/sql/driver"
+	"errors"
+	"io"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -158,4 +163,198 @@ func TestRecordThrottleMetricsEmitsOneIntervalMetricOnThrottleExit(t *testing.T)
 	require.Len(t, spy.tags, 5)
 	assert.Equal(t, []string{"reason:commanded by user"}, spy.tags[3])
 	assert.Equal(t, []string{"reason:commanded by user"}, spy.tags[4])
+}
+
+type throttleQueryConnector struct {
+	queryFunc func(query string) (driver.Rows, error)
+}
+
+func (c *throttleQueryConnector) Driver() driver.Driver { return throttleQueryDriver{} }
+func (c *throttleQueryConnector) Connect(context.Context) (driver.Conn, error) {
+	return &throttleQueryConn{queryFunc: c.queryFunc}, nil
+}
+
+type throttleQueryDriver struct{}
+
+func (throttleQueryDriver) Open(string) (driver.Conn, error) { return nil, driver.ErrSkip }
+
+type throttleQueryConn struct {
+	queryFunc func(query string) (driver.Rows, error)
+}
+
+func (*throttleQueryConn) Prepare(string) (driver.Stmt, error) { return nil, driver.ErrSkip }
+func (*throttleQueryConn) Close() error                        { return nil }
+func (*throttleQueryConn) Begin() (driver.Tx, error)           { return nil, driver.ErrSkip }
+func (c *throttleQueryConn) QueryContext(_ context.Context, query string, _ []driver.NamedValue) (driver.Rows, error) {
+	return c.queryFunc(query)
+}
+
+type throttleQueryRows struct {
+	columns []string
+	values  [][]driver.Value
+	index   int
+}
+
+func (r *throttleQueryRows) Columns() []string { return r.columns }
+func (*throttleQueryRows) Close() error        { return nil }
+func (r *throttleQueryRows) Next(dest []driver.Value) error {
+	if r.index >= len(r.values) {
+		return io.EOF
+	}
+	copy(dest, r.values[r.index])
+	r.index++
+	return nil
+}
+
+func TestCollectGeneralThrottleMetricsThrottleQuery(t *testing.T) {
+	cases := []struct {
+		name           string
+		queryFunc      func(string) (driver.Rows, error)
+		wantThrottled  bool
+		wantReason     string
+		wantReasonHint base.ThrottleReasonHint
+	}{
+		{
+			name: "positive result throttles",
+			queryFunc: func(string) (driver.Rows, error) {
+				return &throttleQueryRows{columns: []string{"res"}, values: [][]driver.Value{{int64(1)}}}, nil
+			},
+			wantThrottled:  true,
+			wantReason:     "throttle-query",
+			wantReasonHint: base.NoThrottleReasonHint,
+		},
+		{
+			name: "zero result does not throttle",
+			queryFunc: func(string) (driver.Rows, error) {
+				return &throttleQueryRows{columns: []string{"res"}, values: [][]driver.Value{{int64(0)}}}, nil
+			},
+			wantThrottled:  false,
+			wantReason:     "",
+			wantReasonHint: base.NoThrottleReasonHint,
+		},
+		{
+			name: "negative result does not throttle",
+			queryFunc: func(string) (driver.Rows, error) {
+				return &throttleQueryRows{columns: []string{"res"}, values: [][]driver.Value{{int64(-1)}}}, nil
+			},
+			wantThrottled:  false,
+			wantReason:     "",
+			wantReasonHint: base.NoThrottleReasonHint,
+		},
+		{
+			name: "query execution error fails closed",
+			queryFunc: func(string) (driver.Rows, error) {
+				return nil, errors.New("Error 1146: Table 'test.missing' doesn't exist")
+			},
+			wantThrottled:  true,
+			wantReason:     "throttle-query error",
+			wantReasonHint: base.NoThrottleReasonHint,
+		},
+		{
+			name: "no rows fails closed",
+			queryFunc: func(string) (driver.Rows, error) {
+				return &throttleQueryRows{columns: []string{"res"}}, nil
+			},
+			wantThrottled:  true,
+			wantReason:     "throttle-query error",
+			wantReasonHint: base.NoThrottleReasonHint,
+		},
+		{
+			name: "NULL value fails closed",
+			queryFunc: func(string) (driver.Rows, error) {
+				return &throttleQueryRows{columns: []string{"res"}, values: [][]driver.Value{{nil}}}, nil
+			},
+			wantThrottled:  true,
+			wantReason:     "throttle-query error",
+			wantReasonHint: base.NoThrottleReasonHint,
+		},
+		{
+			name: "non-integer value fails closed",
+			queryFunc: func(string) (driver.Rows, error) {
+				return &throttleQueryRows{columns: []string{"res"}, values: [][]driver.Value{{"not-an-int"}}}, nil
+			},
+			wantThrottled:  true,
+			wantReason:     "throttle-query error",
+			wantReasonHint: base.NoThrottleReasonHint,
+		},
+		{
+			name: "multiple columns fail closed",
+			queryFunc: func(string) (driver.Rows, error) {
+				return &throttleQueryRows{columns: []string{"a", "b"}, values: [][]driver.Value{{int64(0), int64(0)}}}, nil
+			},
+			wantThrottled:  true,
+			wantReason:     "throttle-query error",
+			wantReasonHint: base.NoThrottleReasonHint,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var seenQuery string
+			db := gosql.OpenDB(&throttleQueryConnector{
+				queryFunc: func(q string) (driver.Rows, error) {
+					seenQuery = q
+					return tc.queryFunc(q)
+				},
+			})
+			defer db.Close()
+
+			thlr := newTestThrottler()
+			thlr.applier.db = db
+			thlr.migrationContext.SetThrottleQuery("select 1")
+
+			require.NoError(t, thlr.collectGeneralThrottleMetrics())
+			assert.Equal(t, "select 1", seenQuery)
+
+			throttled, reason, hint := thlr.shouldThrottle()
+			assert.Equal(t, tc.wantThrottled, throttled)
+			assert.Equal(t, tc.wantReason, reason)
+			assert.Equal(t, tc.wantReasonHint, hint)
+		})
+	}
+}
+
+func TestCollectGeneralThrottleMetricsThrottleQueryRecovery(t *testing.T) {
+	var fail atomic.Bool
+	fail.Store(true)
+
+	db := gosql.OpenDB(&throttleQueryConnector{
+		queryFunc: func(string) (driver.Rows, error) {
+			if fail.Load() {
+				return nil, errors.New("connection reset")
+			}
+			return &throttleQueryRows{columns: []string{"res"}, values: [][]driver.Value{{int64(0)}}}, nil
+		},
+	})
+	defer db.Close()
+
+	thlr := newTestThrottler()
+	thlr.applier.db = db
+	thlr.migrationContext.SetThrottleQuery("select 0")
+
+	// Initially fails closed.
+	require.NoError(t, thlr.collectGeneralThrottleMetrics())
+	throttled, reason, _ := thlr.shouldThrottle()
+	require.True(t, throttled)
+	require.Equal(t, "throttle-query error", reason)
+
+	// Unthrottles once query succeeds with 0.
+	fail.Store(false)
+	require.NoError(t, thlr.collectGeneralThrottleMetrics())
+	throttled, reason, _ = thlr.shouldThrottle()
+	require.False(t, throttled)
+	require.Empty(t, reason)
+
+	// Fails closed again, then unthrottles when query is cleared.
+	fail.Store(true)
+	require.NoError(t, thlr.collectGeneralThrottleMetrics())
+	throttled, reason, _ = thlr.shouldThrottle()
+	require.True(t, throttled)
+	require.Equal(t, "throttle-query error", reason)
+
+	thlr.migrationContext.SetThrottleQuery("")
+	require.NoError(t, thlr.collectGeneralThrottleMetrics())
+	throttled, reason, _ = thlr.shouldThrottle()
+	require.False(t, throttled)
+	require.Empty(t, reason)
 }

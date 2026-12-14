@@ -45,6 +45,7 @@ Note that you may dynamically change both `--max-lag-millis` and the `throttle-c
 #### Throttle query
 
 - When provided, the `--throttle-query` is expected to return a scalar integer. A return value `> 0` implies `gh-ost` should throttle. A return value `<= 0` implied `gh-ost` is free to proceed (pending other throttling factors).
+- If the query fails to execute or does not return a non-NULL integer (including returning no rows or `NULL`), `gh-ost` fails closed and throttles until the query succeeds and returns a value `<= 0` (or the query is cleared).
 
 An example query could be: `--throttle-query="select hour(now()) between 8 and 17"` which implies throttling auto-starts `8:00am` and migration auto-resumes at `18:00pm`.
 
