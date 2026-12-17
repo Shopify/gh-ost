@@ -14,12 +14,13 @@ import (
 // Stop the first lock attempt after the apply worker has acknowledged the handoff.
 type cutOverDrainTestLogger struct {
 	base.Logger
-	beforeLock chan struct{}
-	proceed    chan struct{}
-	locked     chan struct{}
-	onUnlock   func()
-	beforeOnce sync.Once
-	lockedOnce sync.Once
+	beforeLock    chan struct{}
+	proceed       chan struct{}
+	locked        chan struct{}
+	beforeUnlock  func()
+	onLockCleanup func()
+	beforeOnce    sync.Once
+	lockedOnce    sync.Once
 }
 
 func (l *cutOverDrainTestLogger) Infof(format string, args ...interface{}) {
@@ -33,8 +34,11 @@ func (l *cutOverDrainTestLogger) Infof(format string, args ...interface{}) {
 	if format == "Tables locked" {
 		l.lockedOnce.Do(func() { close(l.locked) })
 	}
-	if format == "Tables unlocked" && l.onUnlock != nil {
-		l.onUnlock()
+	if format == "Releasing lock from %s.%s, %s.%s" && l.beforeUnlock != nil {
+		l.beforeUnlock()
+	}
+	if format == "Reverting cut-over idle timeout to %d seconds" && l.onLockCleanup != nil {
+		l.onLockCleanup()
 	}
 }
 
@@ -58,21 +62,53 @@ func (suite *MigratorTestSuite) TestCutOverStopsOnUnknownApplyCommit() {
 	suite.testCutOverDrain("commit")
 }
 
+func (suite *MigratorTestSuite) TestCutOverRetriesAfterCommitAcknowledgedDuringGrace() {
+	suite.testCutOverDrain("commit-delayed")
+}
+
+func (suite *MigratorTestSuite) TestCutOverRetriesAfterLockTimeoutWithCommitInFlight() {
+	suite.testCutOverDrain("lock-timeout")
+}
+
+func (suite *MigratorTestSuite) TestCutOverStopsAfterCommitGraceExpires() {
+	suite.testCutOverDrain("commit-expired")
+}
+
+func (suite *MigratorTestSuite) TestCutOverCommitGraceExpiresWhileLockCleanupStalls() {
+	suite.testCutOverDrain("commit-cleanup-stalled")
+}
+
 func (suite *MigratorTestSuite) testCutOverDrain(fault string) {
+	lockTimeout := fault == "lock-timeout"
+	stallCleanup := fault == "commit-cleanup-stalled"
+	expireCommit := fault == "commit-expired" || stallCleanup
+	delayedCommit := fault == "commit-delayed" || expireCommit
+	commitFault := fault == "commit" || delayedCommit || lockTimeout
 	blockApply := fault != "marker"
 	updatedID := 1
 	if fault == "key-change" {
 		updatedID = 3
 	}
-	commitCount := make(chan struct{}, 4)
-	if fault == "commit" {
+	commits := make(chan context.Context, 4)
+	commitAck := make(chan struct{})
+	commitCanceled := make(chan struct{}, 1)
+	if commitFault {
 		original := execCutOverCommit
 		defer func() { execCutOverCommit = original }()
 		execCutOverCommit = func(ctx context.Context, conn *gosql.Conn) error {
 			if err := original(ctx, conn); err != nil {
 				return err
 			}
-			commitCount <- struct{}{}
+			commits <- ctx
+			if delayedCommit || lockTimeout {
+				select {
+				case <-commitAck:
+					return nil
+				case <-ctx.Done():
+					commitCanceled <- struct{}{}
+					return ctx.Err()
+				}
+			}
 			return io.ErrUnexpectedEOF
 		}
 	}
@@ -105,12 +141,22 @@ func (suite *MigratorTestSuite) testCutOverDrain(fault string) {
 	applyActiveOnUnlock := make(chan bool, 1)
 	if fault == "batch" || fault == "disconnect" || fault == "key-change" {
 		var captureUnlock sync.Once
-		logger.onUnlock = func() {
+		logger.beforeUnlock = func() {
 			captureUnlock.Do(func() {
 				apply := migrator.cutOverApply.Load()
 				applyActiveOnUnlock <- apply != nil && apply.ctx.Err() == nil
 			})
 		}
+	}
+	cleanupStarted := make(chan struct{})
+	cleanupProceed := make(chan struct{})
+	var releaseCleanupGate sync.Once
+	resumeCleanup := func() { releaseCleanupGate.Do(func() { close(cleanupProceed) }) }
+	if stallCleanup || lockTimeout {
+		logger.onLockCleanup = sync.OnceFunc(func() {
+			close(cleanupStarted)
+			<-cleanupProceed
+		})
 	}
 	result := make(chan error, 1)
 	go func() { result <- migrator.Migrate() }()
@@ -118,6 +164,7 @@ func (suite *MigratorTestSuite) testCutOverDrain(fault string) {
 	resumeLock := func() { releaseLockGate.Do(func() { close(logger.proceed) }) }
 	defer func() {
 		resumeLock()
+		resumeCleanup()
 		migration.CancelContext()
 		select {
 		case <-result:
@@ -145,19 +192,55 @@ func (suite *MigratorTestSuite) testCutOverDrain(fault string) {
 		fmt.Sprintf("SELECT id FROM `%s`.`%s` WHERE id = ? FOR UPDATE", migration.DatabaseName, table), blockedID).Scan(&id))
 
 	var applySession int64
+	var apply *cutOverApply
 	if blockApply {
-		apply := migrator.cutOverApply.Load()
+		apply = migrator.cutOverApply.Load()
 		suite.Require().NotNil(apply, "the apply worker must acknowledge handoff before locking")
 		suite.Require().NoError(apply.conn.QueryRowContext(ctx, "SELECT CONNECTION_ID()").Scan(&applySession))
 		_, err := suite.db.ExecContext(ctx, "UPDATE "+getTestTableName()+" SET id = ?, value = 7 WHERE id = 1", updatedID)
 		suite.Require().NoError(err)
 		suite.waitForCutOverRowLock(ctx, table, applySession)
 	}
-	resumeLock()
-	select {
-	case <-logger.locked:
-	case <-ctx.Done():
-		suite.FailNow("cut-over did not lock the original table")
+	if lockTimeout {
+		// Hold a source metadata lock while the reserved worker awaits COMMIT.
+		reader, err := suite.db.BeginTx(ctx, nil)
+		suite.Require().NoError(err)
+		defer reader.Rollback()
+		suite.Require().NoError(reader.QueryRowContext(ctx, "SELECT id FROM "+getTestTableName()+" WHERE id = 1").Scan(&id))
+		suite.Require().NoError(blocker.Rollback())
+		var commitCtx context.Context
+		select {
+		case commitCtx = <-commits:
+		case <-ctx.Done():
+			suite.FailNow("the reserved batch did not commit before LOCK TABLES")
+		}
+		resumeLock()
+		select {
+		case <-cleanupStarted:
+		case <-logger.locked:
+			suite.FailNow("LOCK TABLES succeeded while the reader held a metadata lock")
+		case <-ctx.Done():
+			suite.FailNow("the lock attempt did not time out")
+		}
+		select {
+		case <-apply.ctx.Done():
+		case <-time.After(time.Second):
+			suite.FailNow("the lock failure did not stop apply before lock-session cleanup finished")
+		}
+		apply.commitMu.Lock()
+		commitErr := commitCtx.Err()
+		apply.commitMu.Unlock()
+		suite.Require().NoError(commitErr, "the lock failure canceled an in-flight COMMIT immediately")
+		close(commitAck)
+		suite.Require().NoError(reader.Rollback())
+		resumeCleanup()
+	} else {
+		resumeLock()
+		select {
+		case <-logger.locked:
+		case <-ctx.Done():
+			suite.FailNow("cut-over did not lock the original table")
+		}
 	}
 	if !blockApply {
 		suite.waitForCutOverRowLock(ctx, table, 0)
@@ -166,10 +249,24 @@ func (suite *MigratorTestSuite) testCutOverDrain(fault string) {
 		_, err := suite.db.ExecContext(ctx, fmt.Sprintf("KILL %d", applySession))
 		suite.Require().NoError(err)
 	}
-	if fault == "commit" {
-		// The stalled statement can now finish. Its COMMIT reaches MySQL, but
-		// the injected client error must stop the attempt without replay.
+	assertSourceSchemaUnchanged := func() {
+		var sourceColumns int
+		suite.Require().NoError(suite.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM information_schema.columns
+			WHERE table_schema = ? AND table_name = ? AND column_name = 'foobar'`, migration.DatabaseName, migration.OriginalTableName).Scan(&sourceColumns))
+		suite.Require().Zero(sourceColumns)
+	}
+	if commitFault && !lockTimeout {
+		// Let COMMIT reach MySQL while the source table is locked.
 		suite.Require().NoError(blocker.Rollback())
+	}
+	if delayedCommit {
+		select {
+		case <-commits:
+		case <-ctx.Done():
+			suite.FailNow("the reserved batch did not commit")
+		}
+	}
+	if fault == "commit" {
 		select {
 		case err := <-result:
 			result <- err
@@ -177,23 +274,50 @@ func (suite *MigratorTestSuite) testCutOverDrain(fault string) {
 		case <-ctx.Done():
 			suite.FailNow("migration did not stop after losing the COMMIT response")
 		}
-		suite.Require().Len(commitCount, 1)
-		var applied, sourceColumns int
+		suite.Require().Len(commits, 1)
+		var applied int
 		suite.Require().NoError(suite.db.QueryRowContext(ctx, "SELECT value FROM "+getTestGhostTableName()+" WHERE id = 1").Scan(&applied))
 		suite.Require().Equal(7, applied)
-		suite.Require().NoError(suite.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM information_schema.columns
-			WHERE table_schema = ? AND table_name = ? AND column_name = 'foobar'`, migration.DatabaseName, migration.OriginalTableName).Scan(&sourceColumns))
-		suite.Require().Zero(sourceColumns)
+		assertSourceSchemaUnchanged()
 		return
 	}
 
-	// The original table must become writable while the blocker is still held.
-	// If cut-over waits for the marker SQL or apply batch first, this times out.
+	// The original table must become writable while the row lock or COMMIT
+	// response is still withheld.
 	writeCtx, cancelWrite := context.WithTimeout(ctx, 2500*time.Millisecond)
 	defer cancelWrite()
 	_, err = suite.db.ExecContext(writeCtx, "UPDATE "+getTestTableName()+" SET value = 11 WHERE id = 2")
 	suite.Require().NoError(err, "the original table stayed locked while cut-over SQL was blocked")
-	if blockApply {
+	if delayedCommit {
+		assertSourceSchemaUnchanged()
+		if expireCommit {
+			if stallCleanup {
+				select {
+				case <-cleanupStarted:
+				case <-ctx.Done():
+					suite.FailNow("the lock session did not start post-unlock cleanup")
+				}
+			}
+			select {
+			case <-commitCanceled:
+			case <-time.After(cutOverApplyCommitGrace + time.Second):
+				suite.FailNow("the outstanding COMMIT was not canceled when grace expired")
+			}
+			resumeCleanup()
+			select {
+			case err := <-result:
+				result <- err
+				suite.Require().ErrorIs(err, errCutOverApplyCommitUnknown)
+				suite.Require().ErrorIs(err, context.Canceled)
+			case <-ctx.Done():
+				suite.FailNow("migration did not abort when COMMIT grace expired")
+			}
+			suite.Require().Empty(commits)
+			assertSourceSchemaUnchanged()
+			return
+		}
+		close(commitAck)
+	} else if blockApply && !lockTimeout {
 		select {
 		case stillActive := <-applyActiveOnUnlock:
 			suite.Require().True(stillActive, "the apply connection was canceled before unlock")
@@ -204,7 +328,9 @@ func (suite *MigratorTestSuite) testCutOverDrain(fault string) {
 			return migrator.cutOverApply.Load() == nil
 		}, 2*time.Second, 10*time.Millisecond, "the stalled batch did not give back the reserved connection")
 	}
-	suite.Require().NoError(blocker.Rollback())
+	if !commitFault {
+		suite.Require().NoError(blocker.Rollback())
+	}
 
 	select {
 	case err := <-result:

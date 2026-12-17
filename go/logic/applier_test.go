@@ -827,7 +827,7 @@ func (suite *ApplierTestSuite) lockForCutOver(lockTimeoutSeconds int64, configur
 	tableLocked := make(chan error, 2)
 	go func() {
 		defer close(h.lockSessionExited)
-		_ = applier.AtomicCutOverMagicLock(lockSessionIdChan, tableLocked, h.okToUnlockTable, h.tableUnlocked, h.rename, h.conns, h.conns.Refresh)
+		_ = applier.AtomicCutOverMagicLock(lockSessionIdChan, tableLocked, h.okToUnlockTable, h.tableUnlocked, h.rename, h.conns, h.conns.Refresh, nil)
 	}()
 	suite.Require().NoError(<-tableLocked)
 	h.lockSessionId = <-lockSessionIdChan
@@ -1679,7 +1679,7 @@ func (suite *ApplierTestSuite) testAtomicCutOverRejectsLostSession(expireApply b
 	lockSessionExited := make(chan struct{})
 	go func() {
 		defer close(lockSessionExited)
-		_ = applier.AtomicCutOverMagicLock(make(chan int64, 2), tableLocked, okToUnlockTable, tableUnlocked, newAtomicCutOverRename(), conns, conns.Refresh)
+		_ = applier.AtomicCutOverMagicLock(make(chan int64, 2), tableLocked, okToUnlockTable, tableUnlocked, newAtomicCutOverRename(), conns, conns.Refresh, nil)
 	}()
 	lockErr := <-tableLocked
 	okToUnlockTable <- &AtomicCutOverRenameHandoff{Abort: true}
@@ -1722,7 +1722,7 @@ func (suite *ApplierTestSuite) TestAtomicCutOverRejectsLostKillSessionBeforeLock
 	go func() {
 		defer close(exited)
 		_ = applier.AtomicCutOverMagicLock(make(chan int64, 2), tableLocked, okToUnlockTable,
-			make(chan error, 2), newAtomicCutOverRename(), conns, prepareLock)
+			make(chan error, 2), newAtomicCutOverRename(), conns, prepareLock, nil)
 	}()
 	lockErr := <-tableLocked
 	okToUnlockTable <- &AtomicCutOverRenameHandoff{Abort: true}
